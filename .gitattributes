@@ -1,0 +1,5 @@
+artifacts/**/*.csv text eol=lf
+artifacts/**/*.json text eol=lf
+*.npz binary
+*.mp4 binary
+*.png binary

@@ -1,0 +1,20 @@
+{
+  "time_step_s": 0.15,
+  "speed_at_lift_m_s": 6.0,
+  "coasting_duration_s": 3.0,
+  "speed_at_brake_m_s": 3.2779290676116943,
+  "braking_duration_s": 0.75,
+  "braking_distance_m": 0.9943580627441406,
+  "turns": [
+    {
+      "wheel_angle_rad": 0.25,
+      "ideal_radius_m": 6.266107783433505,
+      "measured_radius_m": 6.266102805812885
+    },
+    {
+      "wheel_angle_rad": 0.45,
+      "ideal_radius_m": 3.31225177808194,
+      "measured_radius_m": 3.312251983414686
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "algorithm": "PPO with tanh Gaussian actions",
+  "config": {
+    "seed": 47,
+    "num_envs": 48,
+    "rollout": 64,
+    "updates": 896,
+    "epochs": 4,
+    "minibatches": 8,
+    "hidden_size": 48,
+    "horizon": 240,
+    "learning_rate": 0.0004,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_epsilon": 0.2,
+    "entropy_coefficient": 0.005,
+    "value_coefficient": 0.5,
+    "max_grad_norm": 0.5
+  },
+  "maps": [
+    0,
+    1,
+    2
+  ],
+  "observation_size": 24,
+  "action_size": 2,
+  "checkpoint_selection": "Final update of the fixed training budget",
+  "environment_steps": 2752512,
+  "gradient_steps": 28672,
+  "checkpoint_sha256": "b084fc63e9534126f9e517202715177f0b985a2fc039f4e382acfedddb98089a",
+  "completed_episodes": {
+    "episodes": 36817,
+    "successes": 35956,
+    "collisions": 675,
+    "timeouts": 186
+  },
+  "setup_compile_seconds": 15.989088400034234,
+  "training_seconds": 98.61445989995264,
+  "steps_per_second": 27911.849872650593,
+  "software": {
+    "python": "3.11.7",
+    "jax": "0.6.2",
+    "optax": "0.2.5",
+    "backend": "cpu"
+  }
+}

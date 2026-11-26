@@ -1,0 +1,26 @@
+{
+  "maps": [
+    0,
+    1,
+    2
+  ],
+  "seed_start": 10000,
+  "seeds_per_map": 32,
+  "max_steps": 240,
+  "policies": [
+    "ppo"
+  ],
+  "case_key": "fold_in(PRNGKey(seed), map_id); split into reset, dynamics and policy keys",
+  "template_key": 0,
+  "step_keys": "fold_in(stream_key, step_index) with index starting at zero",
+  "random_policy": "Independent uniform acceleration and steering on [-1,1] at each step.",
+  "reference_policy": "Observation-only pure pursuit with curvature and lidar speed control.",
+  "ppo_policy": "Deterministic tanh of the actor's Gaussian mean.",
+  "returns": "Undiscounted sum, including the terminal transition.",
+  "min_clearance": "Minimum signed taxi-to-obstacle or taxi-to-wall surface gap, swept per step.",
+  "intervals": "Wilson 95% per map; variability over reset seeds for one policy checkpoint.",
+  "distance_unit": "m",
+  "jax": "0.6.2",
+  "backend": "cpu",
+  "checkpoint_sha256": "a4def8880f77845e4b754a630499aa5de681f53d12136dcb651b76ff4dfcabfb"
+}
