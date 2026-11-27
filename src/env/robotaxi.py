@@ -24,13 +24,14 @@ MAP_DIAGONAL = hypot(GRID_WIDTH - 1, GRID_HEIGHT - 1)
 TRAFFIC_AMPLITUDE = 0.95  # metres on either side of each mover's initial cell
 TRAFFIC_FREQUENCY = 0.9  # radians per second
 PLANNER_MARGIN = 0.8  # extra body clearance, also covers a diagonal grid edge
+START_POSITION_JITTER = 0.5  # per coordinate, in metres
 
 
 @dataclass(frozen=True)
 class RoboTaxiParams:
     max_steps_in_episode: int = 240
     step_size: float = 0.15
-    wheelbase: float = 1.6
+    wheelbase: float = 3.2
     max_speed: float = 6.0
     max_accel: float = 3.5
     max_brake: float = 5.0
@@ -43,9 +44,20 @@ class RoboTaxiParams:
     agent_FOV: float = pi
     path_length: int = 96
     map_height_width: tuple[int, int] = (GRID_HEIGHT, GRID_WIDTH)
+    rear_axle_offset: float = 1.6  # distance from centre of the body to rear axle
+    track_width: float = 1.48
+    max_reverse_speed: float = 2.0
+    max_reverse_accel: float = 2.0
+    vehicle_radius: float = 2.0
+
+    @property
+    def front_axle_offset(self):
+        return self.wheelbase - self.rear_axle_offset
 
 
 class RoboTaxiState(BaseEnvState):
+    """agent_pos is the body centre. speed is the signed rear-axle speed."""
+
     speed: jax.Array
     steering: jax.Array
     bounds: jax.Array
@@ -59,12 +71,17 @@ class RoboTaxiState(BaseEnvState):
 
 
 def advance_vehicle(position, forward, speed, steering, action, params):
-    """Integrate the rear-axle bicycle over one step using midpoint controls."""
+    """Advance the rear axle. Signed pedal input brakes before changing direction."""
     throttle, steer_command = jnp.clip(action, -1.0, 1.0)
     dt = params.step_size
-    wheel_accel = jnp.where(throttle >= 0, params.max_accel, params.max_brake) * throttle
+    direction = jnp.where(speed == 0, jnp.sign(throttle), jnp.sign(speed))
+    pedal_along_motion = direction * throttle
+    drive_accel = jnp.where(direction < 0, params.max_reverse_accel, params.max_accel)
+    accel_limit = jnp.where(pedal_along_motion < 0, params.max_brake, drive_accel)
+    pedal_accel = accel_limit * pedal_along_motion
     resistance = params.rolling_resistance + params.drag * speed**2
-    next_speed = jnp.clip(speed + dt * (wheel_accel - resistance), 0.0, params.max_speed)
+    magnitude = jnp.maximum(jnp.abs(speed) + dt * (pedal_accel - resistance), 0.0)
+    next_speed = jnp.clip(direction * magnitude, -params.max_reverse_speed, params.max_speed)
     slew_limit = params.max_steer_rate * dt
     next_steering = steering + jnp.clip(
         steer_command * params.max_steer - steering, -slew_limit, slew_limit
@@ -72,17 +89,17 @@ def advance_vehicle(position, forward, speed, steering, action, params):
 
     distance = dt * (speed + next_speed) * 0.5
     yaw_change = distance * jnp.tan(0.5 * (steering + next_steering)) / params.wheelbase
-    yaw = jnp.arctan2(forward[1], forward[0])
-    middle = yaw + 0.5 * yaw_change
+    left = jnp.stack((-forward[1], forward[0]))
+    half_yaw = 0.5 * yaw_change
+    middle = jnp.cos(half_yaw) * forward + jnp.sin(half_yaw) * left
     chord = distance * jnp.sinc(yaw_change / (2.0 * jnp.pi))
-    next_position = position + chord * jnp.stack((jnp.cos(middle), jnp.sin(middle)))
-    next_yaw = yaw + yaw_change
-    next_forward = jnp.stack((jnp.cos(next_yaw), jnp.sin(next_yaw)))
+    next_position = position + chord * middle
+    next_forward = jnp.cos(yaw_change) * forward + jnp.sin(yaw_change) * left
     return next_position, next_forward, next_speed, next_steering
 
 
 def _layout(map_id):
-    """Use course cell centres for all interior objects and walls for the rim."""
+    """Place the course street layouts in metres and keep their boundary walls fixed."""
     if map_id not in range(len(MAPS)):
         raise ValueError(f"map_id must be in [0, {len(MAPS) - 1}]")
     rows = MAPS[map_id]
@@ -90,7 +107,14 @@ def _layout(map_id):
     crossing_column = next((row.index("hhhh") + 2 for row in rows if "hhhh" in row), width)
 
     def x_world(column):
-        return CELL_SIZE * column + (CROSSING_EXTRA_WIDTH if column >= crossing_column else 0.0)
+        x = CELL_SIZE * column
+        if column >= crossing_column:
+            x += CROSSING_EXTRA_WIDTH
+        # The two vertical lanes follow the three-car junction on maps 0 and 1.
+        # Leave room for a four-metre taxi between the full traffic envelopes.
+        if map_id in (0, 1) and column in (10, 12):
+            x += 2.0
+        return x
 
     # Two layouts have a solid second row. Its inside edge is the upper wall.
     first_inside = 2 if all(c == "#" for c in rows[1]) else 1
@@ -106,7 +130,9 @@ def _layout(map_id):
                 movers.append(pos)
                 axes.append((1, 0) if cell == "h" else (0, 1))
             elif cell == "S":
-                start = pos
+                # The third start is just one course cell above a parked obstacle.
+                # The extra metre keeps its whole randomized start area clear.
+                start = (pos[0], pos[1] + 1.0) if map_id == 2 else pos
             elif cell == "G":
                 goal = pos
     return start, goal, bounds, statics, movers, axes
@@ -119,7 +145,7 @@ def _padded(points, count, fill):
 
 
 @partial(jax.jit, static_argnames=("length",))
-def _plan(start, goal, bounds, statics, static_mask, anchors, axes, moving_mask, length):
+def _plan(start, goal, bounds, statics, static_mask, anchors, axes, moving_mask, length, vehicle_radius):
     """Solve a clearance-weighted shortest path on the fixed 1 m grid with JAX."""
     height, width = GRID_HEIGHT, GRID_WIDTH
     y, x = jnp.indices((height, width))
@@ -127,15 +153,16 @@ def _plan(start, goal, bounds, statics, static_mask, anchors, axes, moving_mask,
     delta = cells[:, None, :] - statics
     static_gap = jnp.min(jnp.where(static_mask, jnp.linalg.norm(delta, axis=-1), jnp.inf), axis=1)
     wall_gap = jnp.min(jnp.minimum(cells, bounds - cells), axis=1)
-    clearance = jnp.minimum(static_gap - 2 * RADIUS, wall_gap - RADIUS)
+    contact_distance = vehicle_radius + RADIUS
+    clearance = jnp.minimum(static_gap - contact_distance, wall_gap - vehicle_radius)
     legal = clearance >= PLANNER_MARGIN
 
-    # A moving vehicle can occupy a whole line segment. Treat its envelope as
-    # a soft cost so traffic cannot turn a connected map into a dead end.
+    # A moving vehicle can occupy a whole line segment at any traffic phase.
     relative = cells[:, None, :] - anchors
     along = jnp.clip(jnp.sum(relative * axes, axis=-1), -TRAFFIC_AMPLITUDE, TRAFFIC_AMPLITUDE)
     separation = jnp.linalg.norm(relative - along[..., None] * axes, axis=-1)
-    traffic_gap = jnp.min(jnp.where(moving_mask, separation, jnp.inf), axis=1) - 2 * RADIUS
+    traffic_gap = jnp.min(jnp.where(moving_mask, separation, jnp.inf), axis=1) - contact_distance
+    legal &= traffic_gap > 0.0
     density = 1.0 + 0.40 * jax.nn.relu(2.0 - clearance) ** 2
     density += 0.85 * jax.nn.relu(2.0 - traffic_gap) ** 2
 
@@ -143,8 +170,18 @@ def _plan(start, goal, bounds, statics, static_mask, anchors, axes, moving_mask,
     neighbours = cells[:, None, :] + moves
     inside = jnp.all((neighbours >= 0) & (neighbours < jnp.array([width, height])), axis=-1)
     indices = jnp.clip(neighbours[..., 1] * width + neighbours[..., 0], 0, width * height - 1)
+    # The vertices already clear each traffic track. Also check both ends of
+    # the track against the edge interior, so a diagonal cannot clip a disc.
+    # A crossing of the centre lines would already put a grid vertex within
+    # half a diagonal (0.71 m) of the track, closer than the obstacle radius.
+    extent = TRAFFIC_AMPLITUDE * axes
+    track_ends = jnp.concatenate((anchors - extent, anchors + extent))
+    relative_ends = cells[:, None, None, :] - track_ends
+    centre_distances = _closest_swept_distance(relative_ends, relative_ends + moves[None, :, None])
+    active_ends = jnp.concatenate((moving_mask, moving_mask))
+    clear_edge = jnp.all((centre_distances > contact_distance) | ~active_ends, axis=-1)
     cost = 0.5 * (density[:, None] + density[indices]) * jnp.linalg.norm(moves, axis=-1)
-    cost = jnp.where(inside & legal[:, None] & legal[indices], cost, jnp.inf)
+    cost = jnp.where(inside & legal[:, None] & legal[indices] & clear_edge, cost, jnp.inf)
     goal_cell = goal[1].astype(int) * width + goal[0].astype(int)
     start_cell = start[1].astype(int) * width + start[0].astype(int)
     value = jnp.full((height * width,), jnp.inf).at[goal_cell].set(0.0)
@@ -207,12 +244,17 @@ def _ray_ranges(state, params):
     relative = centres - state.agent_pos
     projection = rays @ relative.T
     discriminant = RADIUS**2 - (jnp.sum(relative**2, axis=1) - projection**2)
-    root = jnp.sqrt(jnp.maximum(discriminant, 0))
+    # In reverse mode even a masked sqrt(0) can produce 0 * infinity.
+    crosses = discriminant > 0
+    safe_discriminant = jnp.where(crosses, discriminant, 1.0)
+    root = jnp.where(crosses, jnp.sqrt(safe_discriminant), 0.0)
     first, second = projection - root, projection + root
     circle_hit = jnp.where(first >= 0, first, second)
     circle_hit = jnp.where(active & (discriminant >= 0) & (circle_hit >= 0), circle_hit, jnp.inf)
     wall_delta = jnp.where(rays >= 0, state.bounds - state.agent_pos, -state.agent_pos)
-    wall_hit = jnp.where(jnp.abs(rays) > 1e-7, wall_delta / rays, jnp.inf)
+    toward_wall = jnp.abs(rays) > 1e-7
+    safe_direction = jnp.where(toward_wall, rays, 1.0)
+    wall_hit = jnp.where(toward_wall, wall_delta / safe_direction, jnp.inf)
     wall_hit = jnp.where(wall_hit >= 0, wall_hit, jnp.inf)
     nearest = jnp.minimum(jnp.min(circle_hit, axis=1), jnp.min(wall_hit, axis=1))
     return jnp.minimum(nearest / params.perception_radius, 1.0)
@@ -243,6 +285,17 @@ def _closest_swept_distance(start_relative, end_relative):
     t = jnp.clip(-jnp.sum(start_relative * delta, axis=-1) / jnp.maximum(denom, 1e-10), 0, 1)
     closest = start_relative + t[..., None] * delta
     return jnp.linalg.norm(closest, axis=-1)
+
+
+def _required_argument(name, value, alias):
+    """Accept the course keyword or the spelling used by earlier robo-taxi callers."""
+    if value is None:
+        if alias is None:
+            raise TypeError(f"missing required argument {name!r}")
+        return alias
+    if alias is not None:
+        raise TypeError(f"multiple values for argument {name!r}")
+    return value
 
 
 class RoboTaxiEnv(BaseEnv):
@@ -288,6 +341,15 @@ class RoboTaxiEnv(BaseEnv):
             agent_FOV=float(fov),
         )
         start, goal, bounds, statics, movers, axes = _layout(map_id)
+        # The reset position is uniform in a square. Each obstacle may occupy
+        # its entire axis-aligned track even before the first simulated step.
+        wall_gap = np.min(np.minimum(start, np.subtract(bounds, start))) - START_POSITION_JITTER
+        centres = np.asarray(statics + movers)
+        extents = np.concatenate((np.zeros((len(statics), 2)), TRAFFIC_AMPLITUDE * np.abs(axes)))
+        gaps = np.maximum(np.abs(centres - start) - extents - START_POSITION_JITTER, 0.0)
+        minimum_separation = np.min(np.linalg.norm(gaps, axis=1))
+        if wall_gap <= params.vehicle_radius or minimum_separation <= params.vehicle_radius + RADIUS:
+            raise ValueError(f"starting area on map {map_id} touches a wall or obstacle")
         start, goal, bounds = (jnp.asarray(v, jnp.float32) for v in (start, goal, bounds))
         # The largest course map has 24 interior static objects and seven movers.
         static, static_mask = _padded(statics, 32, -1000)
@@ -303,6 +365,7 @@ class RoboTaxiEnv(BaseEnv):
             axes,
             moving_mask,
             path_length,
+            params.vehicle_radius,
         )
         if not bool(reached):
             raise ValueError(
@@ -343,7 +406,7 @@ class RoboTaxiEnv(BaseEnv):
         """Sample a nearby start, route-relative heading and two traffic phases."""
         del params
         samples = jax.random.uniform(key, (5,), minval=-1.0, maxval=1.0)
-        position = template.path_array[0] + 0.50 * samples[:2]
+        position = template.path_array[0] + START_POSITION_JITTER * samples[:2]
         target, potential = _route_cue(position, template.path_array, template.path_arclength)
         aim = target - position
         yaw = jnp.arctan2(aim[1], aim[0]) + 0.40 * samples[2]
@@ -363,39 +426,51 @@ class RoboTaxiEnv(BaseEnv):
         )
 
     @staticmethod
-    @partial(jax.jit, static_argnames=("params",))
-    def reset(key, params, template):
+    @partial(jax.jit, static_argnames=("env_params", "params"))
+    def reset(key, env_params=None, init_state=None, *, params=None, template=None):
+        params = _required_argument("env_params", env_params, params)
+        template = _required_argument("init_state", init_state, template)
         state = RoboTaxiEnv.reset_state(key, params, template)
         return RoboTaxiEnv.get_observation(state, params), state
 
     @staticmethod
-    @partial(jax.jit, static_argnames=("params",))
-    def get_observation(state, params):
+    @partial(jax.jit, static_argnames=("env_params", "params"))
+    def get_observation(env_state=None, env_params=None, *, state=None, params=None):
         """Return local target/goal bearings, four scalars, then normalized lidar.
 
         A bearing is (forward, left). Scalars are goal distance, speed, steer
         angle and waypoint distance, divided by their respective scales.
         Ray zero faces forward; increasing ray indices rotate counterclockwise.
         """
+        state = _required_argument("env_state", env_state, state)
+        params = _required_argument("env_params", env_params, params)
         target, _ = _route_cue(state.agent_pos, state.path_array, state.path_arclength)
         return _observation(state, params, target)
 
     @staticmethod
-    @partial(jax.jit, static_argnames=("params",))
-    def step(key, state, action, params):
+    @partial(jax.jit, static_argnames=("env_params", "params"))
+    def step(key, env_state=None, action=None, env_params=None, *, state=None, params=None):
         """Advance one transition. A collision takes precedence over goal contact.
 
         The caller resets on done. A pure time-limit truncation retains the last
         state and observation so a value estimate can bootstrap from them.
         """
         del key  # Conditional on the episode's initial phase, dynamics are deterministic.
-        position, forward, speed, steering = advance_vehicle(
-            state.agent_pos,
+        state = _required_argument("env_state", env_state, state)
+        params = _required_argument("env_params", env_params, params)
+        if action is None:
+            raise TypeError("missing required argument 'action'")
+        rear_displacement, forward, speed, steering = advance_vehicle(
+            jnp.zeros_like(state.agent_pos),
             state.agent_forward_dir,
             state.speed,
             state.steering,
             action,
             params,
+        )
+        # The rigid body centre is rear_position + rear_axle_offset * forward.
+        position = state.agent_pos + (
+            rear_displacement + params.rear_axle_offset * (forward - state.agent_forward_dir)
         )
         time = state.time + 1
         moving, velocity = _traffic(
@@ -410,15 +485,18 @@ class RoboTaxiEnv(BaseEnv):
         distances = _closest_swept_distance(
             state.agent_pos - previous_obstacles, position - obstacles
         )
-        obstacle_clearance = jnp.min(jnp.where(active, distances, jnp.inf)) - 2 * RADIUS
+        contact_distance = params.vehicle_radius + RADIUS
+        obstacle_clearance = jnp.min(jnp.where(active, distances, jnp.inf)) - contact_distance
         positions = jnp.stack((state.agent_pos, position))
-        wall_clearance = jnp.min(jnp.minimum(positions, state.bounds - positions)) - RADIUS
+        wall_clearance = (
+            jnp.min(jnp.minimum(positions, state.bounds - positions)) - params.vehicle_radius
+        )
         clearance = jnp.minimum(obstacle_clearance, wall_clearance)
         collision = clearance <= 0
         goal_distance = _closest_swept_distance(
             state.agent_pos - state.goal_pos, position - state.goal_pos
         )
-        success = (goal_distance <= 2 * RADIUS) & ~collision
+        success = (goal_distance <= contact_distance) & ~collision
         truncated = (time >= params.max_steps_in_episode) & ~(success | collision)
         done = success | collision | truncated
 

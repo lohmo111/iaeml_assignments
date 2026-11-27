@@ -323,6 +323,7 @@ def _fit(config, output):
     checkpoint_info = {
         "algorithm": "PPO with tanh Gaussian actions",
         "config": asdict(config),
+        "environment": asdict(env_params),
         "maps": [0, 1, 2],
         "observation_size": int(obs.shape[-1]),
         "action_size": ppo.ACTION_DIM,

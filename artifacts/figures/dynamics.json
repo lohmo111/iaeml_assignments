@@ -1,20 +1,49 @@
 {
   "time_step_s": 0.15,
+  "wheelbase_m": 3.2,
+  "track_width_m": 1.48,
+  "vehicle_radius_m": 2.0,
+  "max_steer_rate_rad_s": 2.4,
+  "steering_angles_from_rest_rad": [
+    0.0,
+    0.36000001430511475,
+    0.6499999761581421
+  ],
+  "time_from_centre_to_lock_s": 0.3,
   "speed_at_lift_m_s": 6.0,
   "coasting_duration_s": 3.0,
   "speed_at_brake_m_s": 3.2779290676116943,
   "braking_duration_s": 0.75,
   "braking_distance_m": 0.9943580627441406,
+  "final_reverse_speed_m_s": -2.0,
+  "distance_in_reverse_m": 2.785238265991211,
   "turns": [
     {
       "wheel_angle_rad": 0.25,
-      "ideal_radius_m": 6.266107783433505,
-      "measured_radius_m": 6.266102805812885
+      "ideal_radius_m": 12.53221556686701,
+      "measured_radius_m": 12.532189817310336,
+      "ideal_body_centre_radius_m": 12.63393948910726,
+      "measured_body_centre_radius_m": 12.63391267805948,
+      "ideal_front_axle_radius_m": 12.93431200390743,
+      "measured_front_axle_radius_m": 12.93428382474243
     },
     {
       "wheel_angle_rad": 0.45,
-      "ideal_radius_m": 3.31225177808194,
-      "measured_radius_m": 3.312251983414686
+      "ideal_radius_m": 6.62450355616388,
+      "measured_radius_m": 6.624499853932573,
+      "ideal_body_centre_radius_m": 6.814986967385036,
+      "measured_body_centre_radius_m": 6.8149828219541115,
+      "ideal_front_axle_radius_m": 7.356904740828706,
+      "measured_front_axle_radius_m": 7.356900014746827
+    },
+    {
+      "wheel_angle_rad": 0.65,
+      "ideal_radius_m": 4.209394215090965,
+      "measured_radius_m": 4.209396181925136,
+      "ideal_body_centre_radius_m": 4.503221031444191,
+      "measured_body_centre_radius_m": 4.503223192818929,
+      "ideal_front_axle_radius_m": 5.2876270346953635,
+      "measured_front_axle_radius_m": 5.287629619588061
     }
   ]
 }

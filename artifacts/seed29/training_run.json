@@ -17,6 +17,31 @@
     "value_coefficient": 0.5,
     "max_grad_norm": 0.5
   },
+  "environment": {
+    "max_steps_in_episode": 240,
+    "step_size": 0.15,
+    "wheelbase": 3.2,
+    "max_speed": 6.0,
+    "max_accel": 3.5,
+    "max_brake": 5.0,
+    "rolling_resistance": 0.18,
+    "drag": 0.035,
+    "max_steer": 0.65,
+    "max_steer_rate": 2.4,
+    "perception_radius": 10.0,
+    "num_ray_sensors": 16,
+    "agent_FOV": 3.141592653589793,
+    "path_length": 96,
+    "map_height_width": [
+      28,
+      63
+    ],
+    "rear_axle_offset": 1.6,
+    "track_width": 1.48,
+    "max_reverse_speed": 2.0,
+    "max_reverse_accel": 2.0,
+    "vehicle_radius": 2.0
+  },
   "maps": [
     0,
     1,
@@ -27,16 +52,16 @@
   "checkpoint_selection": "Final update of the fixed training budget",
   "environment_steps": 2752512,
   "gradient_steps": 28672,
-  "checkpoint_sha256": "a4def8880f77845e4b754a630499aa5de681f53d12136dcb651b76ff4dfcabfb",
+  "checkpoint_sha256": "741381b8d479dadbc368516fabe356404e93b5ec1ff6d63c4e913da6f25769b6",
   "completed_episodes": {
-    "episodes": 36677,
-    "successes": 35918,
-    "collisions": 620,
-    "timeouts": 139
+    "episodes": 35792,
+    "successes": 31548,
+    "collisions": 3754,
+    "timeouts": 490
   },
-  "setup_compile_seconds": 14.76824589993339,
-  "training_seconds": 105.99044920003507,
-  "steps_per_second": 25969.434234637523,
+  "setup_compile_seconds": 23.6594502000371,
+  "training_seconds": 118.5066577999387,
+  "steps_per_second": 23226.644402095557,
   "software": {
     "python": "3.11.7",
     "jax": "0.6.2",

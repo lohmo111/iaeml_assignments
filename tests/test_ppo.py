@@ -20,14 +20,14 @@ def test_gae_separates_goal_timeout_and_unfinished_rollout():
 
 
 def test_entropy_includes_change_of_variables_and_remains_finite():
-    mean = jnp.broadcast_to(jnp.array([0.4, -1.0]), (8192, 2))
+    mean = jnp.broadcast_to(jnp.array([0.4, -1.0]), (16384, 2))
     log_std = jnp.array([-0.2, 0.2])
-    key = jax.random.PRNGKey(24)
-    action, _, latent_logp = ppo.sample_action(key, mean, log_std)
+    sample_key, entropy_key, stress_key = jax.random.split(jax.random.key(24), 3)
+    action, _, latent_logp = ppo.sample_action(sample_key, mean, log_std)
     empirical = (-latent_logp + jnp.log1p(-jnp.square(action)).sum(axis=-1)).mean()
-    estimate = ppo.squashed_entropy(key, mean, log_std).mean()
+    estimate = ppo.squashed_entropy(entropy_key, mean, log_std).mean()
     np.testing.assert_allclose(empirical, estimate, atol=0.035)
-    assert np.isfinite(ppo.squashed_entropy(key, mean * 100, log_std)).all()
+    assert np.isfinite(ppo.squashed_entropy(stress_key, mean * 100, log_std)).all()
 
 
 def test_checkpoint_preserves_single_and_batched_deterministic_actions(tmp_path):

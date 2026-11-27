@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+from dataclasses import asdict
 from operator import itemgetter
 from pathlib import Path
 from typing import NamedTuple
@@ -23,31 +24,58 @@ LIDAR_ABLATION = "ppo_no_lidar"
 
 
 def reference_action(observation, params):
-    """Pure pursuit with lidar braking along the intended turning arc."""
+    """Track the route with pure pursuit, checking reachable space with lidar."""
     forward, left = observation[:2]
-    lookahead = jnp.maximum(observation[7] * params.perception_radius, 0.5)
-    curvature = 2.0 * left / lookahead
+    lookahead = observation[7] * params.perception_radius
+    # The body centre starts at (a, 0) in the rear-axle frame. A turn about
+    # (0, 1/k) puts it at (rear_x, rear_y) when both points have the same radius.
+    rear_x = forward * lookahead + params.rear_axle_offset
+    rear_y = left * lookahead
+    chord_term = rear_x**2 + rear_y**2 - params.rear_axle_offset**2
+    curvature = 2.0 * rear_y / jnp.maximum(chord_term, 0.25)
     steering = jnp.arctan(params.wheelbase * curvature)
-    heading_error = jnp.arctan2(left, forward)
-    steering = jnp.where(forward < 0.0, jnp.sign(heading_error) * params.max_steer, steering)
+    heading_error = jnp.arctan2(rear_y, rear_x)
+    steering = jnp.where(rear_x < 0.0, jnp.sign(heading_error) * params.max_steer, steering)
     speed = observation[5] * params.max_speed
     cruise_speed = 4.0 - 1.7 * jnp.minimum(jnp.abs(heading_error), 1.0)
     distances = observation[8:] * params.perception_radius
     angles = ray_angles(params)
     hits = distances[:, None] * jnp.stack((jnp.cos(angles), jnp.sin(angles)), axis=1)
-    # A front ray can miss the obstacle swept by the side of the turning car.
-    # Check the disc along candidate stopping positions on the commanded arc.
-    arc_lengths = jnp.arange(0.25, 5.25, 0.25)
-    arc_curvature = (
-        jnp.tan(jnp.clip(steering, -params.max_steer, params.max_steer)) / params.wheelbase
+    # The route can turn towards a nearby obstacle even when another arc is open.
+    # Compare the requested wheel angle with straight, half-lock and full-lock turns.
+    # Start turning away from close front-quarter hits before they lie on the
+    # nominal arc. Equal returns on both sides cancel, including in a corridor.
+    front_quarters = jnp.maximum(jnp.cos(angles), 0.0) * jnp.sin(angles)
+    clearance = distances - params.vehicle_radius
+    pressure = front_quarters * jnp.clip(1.0 - clearance / 3.0, 0.0, 1.0)
+    avoidance = jnp.max(pressure) + jnp.min(pressure)
+    # Tracking gain compensates for the finite steering-rate response in turns.
+    nominal_steering = jnp.clip(1.3 * steering - 1.2 * avoidance, -params.max_steer, params.max_steer)
+    angles_to_try = jnp.concatenate(
+        (nominal_steering[None], jnp.linspace(-params.max_steer, params.max_steer, 5))
     )
-    yaw = arc_lengths * arc_curvature
+    arc_lengths = jnp.arange(0.25, 5.25, 0.25)
+    yaw = (jnp.tan(angles_to_try) / params.wheelbase)[:, None] * arc_lengths
     chord = arc_lengths * jnp.sinc(yaw / (2.0 * jnp.pi))
-    centres = chord[:, None] * jnp.stack((jnp.cos(yaw / 2), jnp.sin(yaw / 2)), axis=1)
-    nearby = jnp.linalg.norm(centres[:, None] - hits, axis=-1) < 1.22
-    blocked = jnp.any(nearby & (distances < params.perception_radius - 1e-3), axis=1)
-    free_path = jnp.min(jnp.where(blocked, arc_lengths, 6.0))
-    braking_speed = jnp.sqrt(2.0 * 2.5 * jnp.maximum(free_path - 0.55, 0.0))
+    centres = chord[..., None] * jnp.stack((jnp.cos(yaw / 2), jnp.sin(yaw / 2)), axis=-1)
+    centres += params.rear_axle_offset * jnp.stack((jnp.cos(yaw) - 1, jnp.sin(yaw)), axis=-1)
+    # Each return is a surface point. Sweep the full taxi radius past it and
+    # keep a 22 cm buffer wherever available. A close side return can recede.
+    safe_distance = jnp.clip(distances, params.vehicle_radius, params.vehicle_radius + 0.22)
+    nearby = jnp.linalg.norm(centres[:, :, None, :] - hits, axis=-1) < safe_distance
+    blocked = jnp.any(nearby & (distances < params.perception_radius - 1e-3), axis=-1)
+    free_paths = jnp.min(jnp.where(blocked, arc_lengths, 6.0), axis=1)
+    braking_deceleration = 2.5
+    stopping_margin = 0.55
+    stopping_distance = stopping_margin + speed**2 / (2.0 * braking_deceleration)
+    safe_progress = jnp.minimum(free_paths, stopping_distance)
+    # Prefer pure pursuit whenever it leaves enough room to stop. If all paths
+    # are short, take the longest and brake according to its available distance.
+    deviation = jnp.abs(angles_to_try - nominal_steering)
+    best = jnp.argmin(jnp.where(safe_progress == jnp.max(safe_progress), deviation, jnp.inf))
+    steering, free_path = angles_to_try[best], free_paths[best]
+    stopping_room = jnp.maximum(free_path - stopping_margin, 0.0)
+    braking_speed = jnp.sqrt(2.0 * braking_deceleration * stopping_room)
     target = jnp.minimum(cruise_speed, braking_speed)
     acceleration = jnp.clip(0.65 * (target - speed), -1.0, 1.0)
     return jnp.array([acceleration, jnp.clip(steering / params.max_steer, -1.0, 1.0)])
@@ -270,6 +298,7 @@ def main():
     write_csv(args.out_dir / "episodes.csv", rows)
     write_csv(args.out_dir / "summary.csv", groups)
     protocol = {
+        "environment": asdict(params),
         "maps": list(args.map_ids),
         "seed_start": args.seed_start,
         "seeds_per_map": args.n_seeds,
@@ -278,8 +307,12 @@ def main():
         "case_key": "fold_in(PRNGKey(seed), map_id); split into reset, dynamics and policy keys",
         "template_key": 0,
         "step_keys": "fold_in(stream_key, step_index) with index starting at zero",
-        "random_policy": "Independent uniform acceleration and steering on [-1,1] at each step.",
-        "reference_policy": "Observation-only pure pursuit with curvature and lidar speed control.",
+        "random_policy": "Independent uniform longitudinal and steering commands on [-1,1] at each step.",
+        "reference_policy": (
+            "Observation-only pure pursuit of a body-centre waypoint with rear-axle kinematics. "
+            "Front-quarter lidar biases steering away from nearby surfaces. The controller "
+            "checks candidate arcs using the taxi radius and brakes according to the free path."
+        ),
         "ppo_policy": "Deterministic tanh of the actor's Gaussian mean.",
         "returns": "Undiscounted sum, including the terminal transition.",
         "min_clearance": "Minimum signed taxi-to-obstacle or taxi-to-wall surface gap, swept per step.",

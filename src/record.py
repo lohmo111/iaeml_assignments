@@ -2,6 +2,7 @@
 
 import argparse
 import math
+from dataclasses import replace
 from functools import lru_cache
 from itertools import pairwise
 from operator import itemgetter
@@ -23,6 +24,7 @@ from evaluate import (
     make_episode,
     outcome_name,
 )
+from utils.vehicle_drawing import PAINT, draw_taxi, fitted_taxi_scale
 
 FRAME_SIZE = (1120, 592)
 BACK = "#111c28"
@@ -36,7 +38,7 @@ ROUTE = "#7299b8"
 STATIC = "#70838e"
 MOVING = "#f09a63"
 GOAL = "#8ce2a4"
-TAXI = "#5de3dc"
+TAXI = PAINT
 COLLISION = "#ff9d91"
 
 
@@ -70,6 +72,33 @@ def signed_control(draw, x, y, width, title, value):
 @lru_cache(maxsize=16)
 def _display_bearings(params):
     return np.asarray(ray_angles(params))
+
+
+def interpolate_motion(previous_state, next_state, previous_observation, next_observation, t):
+    """Interpolate display values between two physics ticks, following the shorter yaw arc."""
+    if t <= 0:
+        return previous_state, previous_observation
+    if t >= 1:
+        return next_state, next_observation
+
+    def blend(a, b):
+        a = np.asarray(a)
+        return a + t * (np.asarray(b) - a)
+
+    before = np.asarray(previous_state.agent_forward_dir)
+    after = np.asarray(next_state.agent_forward_dir)
+    turn = math.atan2(before[0] * after[1] - before[1] * after[0], before @ after)
+    yaw = math.atan2(before[1], before[0]) + t * turn
+    state = replace(
+        previous_state,
+        time=blend(previous_state.time, next_state.time),
+        agent_pos=blend(previous_state.agent_pos, next_state.agent_pos),
+        agent_forward_dir=np.array([math.cos(yaw), math.sin(yaw)]),
+        steering=blend(previous_state.steering, next_state.steering),
+        speed=blend(previous_state.speed, next_state.speed),
+        kinematic_obstacles=blend(previous_state.kinematic_obstacles, next_state.kinematic_obstacles),
+    )
+    return state, blend(previous_observation, next_observation)
 
 
 def render_frame(
@@ -173,34 +202,42 @@ def render_frame(
         if distance < params.perception_radius - 0.01:
             x, y = xy(end)
             draw.ellipse((x - 1, y - 1, x + 1, y + 1), fill=ROUTE)
-    circle(position, 1.0, TAXI, "#dcfffa", 2)
-    x, y = xy(position)
-    tip = xy(position + direction * 0.82)
-    draw.line((x, y, tip[0], tip[1]), fill="#12434d", width=4)
+    steering = float(state.steering)
+    speed = float(state.speed)
+    draw_taxi(image, xy(position), scale, heading, steering, params, reversing=speed < 0)
 
     draw.line((826, 124, 826, 494), fill=GRID, width=1)
     left_panel, right_panel = 852, 1088
     status_color = {"Goal reached": GOAL, "Collision": COLLISION, "Time limit": MOVING}.get(
         outcome, TAXI
     )
-    draw.ellipse((left_panel, 130, left_panel + 10, 140), fill=status_color)
-    draw.text((left_panel + 20, 122), outcome, font=font(19, True), fill=status_color)
-    draw.text((left_panel, 168), "Vehicle speed", font=font(15), fill=MUTED)
-    draw.text((left_panel, 190), f"{float(state.speed):.1f} m/s", font=font(34, True), fill=TEXT)
+    draw.ellipse((left_panel, 128, left_panel + 9, 137), fill=status_color)
+    draw.text((left_panel + 17, 119), outcome, font=font(19, True), fill=status_color)
+    travel = "Reverse" if speed < 0 else "Forward" if speed > 0 else "Stopped"
+    draw.text((left_panel, 158), f"Speed  /  {travel}", font=font(14), fill=MUTED)
+    draw.text((left_panel, 177), f"{speed:z.1f} m/s", font=font(28, True), fill=TEXT)
+    draw.text((left_panel, 220), "Wheel angle", font=font(14), fill=MUTED)
+    draw.text((left_panel, 240), f"{math.degrees(steering):+.1f}°", font=font(22, True), fill=TEXT)
+    # The map uses actual metres. The panel fits the whole car with its nose up.
+    draw.text((1044, 144), "FRONT", font=font(11, True), fill=MUTED, anchor="ma")
+    draw_taxi(
+        image, (1044, 216), fitted_taxi_scale(params, 112, 76), math.pi / 2, steering, params,
+        show_axles=True, reversing=speed < 0,
+    )
     step = int(state.time)
     rows = (
         ("Goal distance", f"{np.linalg.norm(goal - position):.1f} m"),
-        ("Simulated time", f"{step * params.step_size:.2f} s"),
+        ("Simulated time", f"{float(state.time) * params.step_size:.2f} s"),
         ("Step", f"{step} / {params.max_steps_in_episode}"),
         ("Return", f"{episode_return:+.2f}"),
     )
     for i, (name, value) in enumerate(rows):
-        y = 248 + i * 28
+        y = 282 + i * 23
         draw.text((left_panel, y), name, font=font(15), fill=MUTED)
         draw.text((right_panel, y), value, font=font(16, True), fill=TEXT, anchor="ra")
-    draw.line((left_panel, 368, right_panel, 368), fill=GRID)
-    signed_control(draw, left_panel, 382, right_panel - left_panel, "Acceleration", action[0])
-    signed_control(draw, left_panel, 438, right_panel - left_panel, "Steering", action[1])
+    draw.line((left_panel, 377, right_panel, 377), fill=GRID)
+    signed_control(draw, left_panel, 388, right_panel - left_panel, "Drive / brake input", action[0])
+    signed_control(draw, left_panel, 443, right_panel - left_panel, "Steering input", action[1])
 
     draw.line((32, 512, 1088, 512), fill=GRID)
     legend = (
@@ -213,7 +250,10 @@ def render_frame(
     )
     x = 38
     for title, color in legend:
-        if title in ("Planned route", "Lidar"):
+        if title == "Taxi / trail":
+            draw.line((x, 549, x + 20, 549), fill=TAXI, width=2)
+            draw_taxi(image, (x + 11, 549), fitted_taxi_scale(params, 17, 12), 0, 0, params)
+        elif title in ("Planned route", "Lidar"):
             draw.line((x, 549, x + 19, 549), fill=color, width=3)
             if title == "Planned route":
                 draw.line((x + 7, 549, x + 10, 549), fill=BACK, width=3)
@@ -273,23 +313,35 @@ def main():
             for _ in range(fps // 2):
                 writer.send(initial)
             steps = int(r.steps)
+            previous_state, previous_obs, previous_return = start, obs, 0.0
             for i in range(steps):
                 state = jax.tree.map(itemgetter(i), trace.states)
-                trail.append(state.agent_pos)
+                current_obs = trace.observations[i]
                 terminal = i + 1 == steps
-                frame = render_frame(
-                    params,
-                    state,
-                    trace.observations[i],
-                    trace.actions[i],
-                    trail,
-                    **labels,
-                    outcome=end if terminal else "Running",
-                    episode_return=trace.returns[i],
-                ).tobytes()
-                copies = round((i + 1) * params.step_size * fps) - round(i * params.step_size * fps)
-                for _ in range(copies + (fps if terminal else 0)):
+                samples = round((i + 1) * params.step_size * fps) - round(i * params.step_size * fps)
+                if terminal:
+                    samples = max(1, samples)
+                for sample in range(1, samples + 1):
+                    view, view_obs = interpolate_motion(
+                        previous_state, state, previous_obs, current_obs, sample / samples
+                    )
+                    last_sample = sample == samples
+                    frame = render_frame(
+                        params,
+                        view,
+                        view_obs,
+                        trace.actions[i],
+                        [*trail, view.agent_pos],
+                        **labels,
+                        outcome=end if terminal and last_sample else "Running",
+                        episode_return=trace.returns[i] if last_sample else previous_return,
+                    ).tobytes()
                     writer.send(frame)
+                if terminal:
+                    for _ in range(fps):
+                        writer.send(frame)
+                trail.append(state.agent_pos)
+                previous_state, previous_obs, previous_return = state, current_obs, trace.returns[i]
             print(
                 f"{name[args.policy]} / map {map_id} / seed {args.seed}: "
                 f"{end}, {steps} steps, return {float(r.return_):.2f}",

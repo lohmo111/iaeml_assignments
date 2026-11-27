@@ -59,8 +59,8 @@ def dynamics_figure(output):
             np.concatenate(([np.asarray(x)], np.asarray(xs))) for x, xs in zip(start, history)
         )
 
-    gas_steps, coast_steps, brake_steps = 16, 20, 12
-    gas = np.repeat([1.0, 0.0, -1.0], [gas_steps, coast_steps, brake_steps])
+    gas_steps, coast_steps, opposite_pedal_steps = 16, 20, 18
+    gas = np.repeat([1.0, 0.0, -1.0], [gas_steps, coast_steps, opposite_pedal_steps])
     positions, _, speeds, _ = drive(
         (origin, forward, jnp.float32(0), jnp.float32(0)),
         np.column_stack((gas, np.zeros_like(gas))),
@@ -68,21 +68,36 @@ def dynamics_figure(output):
     times = np.arange(len(speeds)) * dt
     brake_start = gas_steps + coast_steps
     stopped = brake_start + np.flatnonzero(speeds[brake_start:] == 0)[0]
+    steering_steps = int(np.ceil(params.max_steer / (params.max_steer_rate * dt)))
+    _, _, _, steer_angles = drive(
+        (origin, forward, jnp.float32(0), jnp.float32(0)),
+        np.tile([0.0, 1.0], (steering_steps + 1, 1)),
+    )
+    at_lock = np.flatnonzero(np.isclose(steer_angles, params.max_steer))[0]
     summary = {
         "time_step_s": dt,
+        "wheelbase_m": params.wheelbase,
+        "track_width_m": params.track_width,
+        "vehicle_radius_m": params.vehicle_radius,
+        "max_steer_rate_rad_s": params.max_steer_rate,
+        "steering_angles_from_rest_rad": steer_angles[: at_lock + 1].tolist(),
+        "time_from_centre_to_lock_s": float(at_lock * dt),
         "speed_at_lift_m_s": float(speeds[gas_steps]),
         "coasting_duration_s": coast_steps * dt,
         "speed_at_brake_m_s": float(speeds[brake_start]),
         "braking_duration_s": float((stopped - brake_start) * dt),
         "braking_distance_m": float(positions[stopped, 0] - positions[brake_start, 0]),
+        "final_reverse_speed_m_s": float(speeds[-1]),
+        "distance_in_reverse_m": float(positions[stopped, 0] - positions[-1, 0]),
         "turns": [],
     }
 
-    fig, (longitudinal, turning) = plt.subplots(1, 2, figsize=(10, 4.45), constrained_layout=True)
+    fig, (longitudinal, turning) = plt.subplots(1, 2, figsize=(10.8, 4.7), constrained_layout=True)
     for start, end, label, color in (
         (0, gas_steps, "Разгон", BLUE),
         (gas_steps, brake_start, "Накат", TEAL),
-        (brake_start, len(times) - 1, "Торможение", ORANGE),
+        (brake_start, stopped, "Торможение", ORANGE),
+        (stopped, len(times) - 1, "Задний ход", "#785593"),
     ):
         longitudinal.axvspan(times[start], times[end], color=color, alpha=0.055, linewidth=0)
         longitudinal.plot(
@@ -93,39 +108,47 @@ def dynamics_figure(output):
         xlabel="Время, с",
         ylabel="Скорость, м/с",
         xlim=(0, times[-1]),
-        ylim=(-0.1, params.max_speed + 0.55),
+        ylim=(-params.max_reverse_speed - 0.4, params.max_speed + 0.55),
     )
+    longitudinal.axhline(0, lw=0.7, color="#82909b")
     longitudinal.grid(axis="y", alpha=0.16)
-    longitudinal.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3, fontsize=9)
+    longitudinal.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=9)
 
-    for angle, color in ((0.25, BLUE), (0.45, ORANGE)):
+    def fitted_radius(points):
+        design = np.column_stack((2 * points, np.ones(len(points))))
+        cx, cy, intercept = np.linalg.lstsq(design, np.sum(points**2, axis=1), rcond=None)[0]
+        return float(np.sqrt(intercept + cx**2 + cy**2))
+
+    for angle, color in ((0.25, BLUE), (0.45, ORANGE), (params.max_steer, TEAL)):
         speed = 3.0
         radius = params.wheelbase / np.tan(angle)
         throttle = (params.rolling_resistance + params.drag * speed**2) / params.max_accel
         n = round(2 * np.pi * radius / (speed * dt))
         actions = np.tile([throttle, angle / params.max_steer], (n, 1))
-        pos, _, _, _ = drive((origin, forward, jnp.float32(speed), jnp.float32(angle)), actions)
-        # Fit a circle to simulated positions, independent of the formula for the ideal radius.
-        design = np.column_stack((2 * pos, np.ones(len(pos))))
-        cx, cy, intercept = np.linalg.lstsq(design, np.sum(pos**2, axis=1), rcond=None)[0]
-        fitted = float(np.sqrt(intercept + cx**2 + cy**2))
-        summary["turns"].append(
-            {"wheel_angle_rad": angle, "ideal_radius_m": float(radius), "measured_radius_m": fitted}
+        rear, headings, _, _ = drive(
+            (origin, forward, jnp.float32(speed), jnp.float32(angle)), actions
         )
-        turning.plot(
-            pos[:, 0],
-            pos[:, 1],
-            color=color,
-            lw=2.3,
-            label=f"δ = {angle:.2f} рад, R = {fitted:.2f} м".replace(".", ","),
-        )
-    turning.scatter([0], [0], s=24, color="#182637", zorder=3)
+        centre = rear + params.rear_axle_offset * headings
+        front = rear + params.wheelbase * headings
+        summary["turns"].append({
+            "wheel_angle_rad": angle,
+            "ideal_radius_m": float(radius),
+            "measured_radius_m": fitted_radius(rear),
+            "ideal_body_centre_radius_m": float(np.hypot(radius, params.rear_axle_offset)),
+            "measured_body_centre_radius_m": fitted_radius(centre),
+            "ideal_front_axle_radius_m": float(np.hypot(radius, params.wheelbase)),
+            "measured_front_axle_radius_m": fitted_radius(front),
+        })
+        angle_label = f"{angle:.2f}".replace(".", ",") + " рад"
+        turning.plot(*rear.T, color=color, lw=2, label=angle_label + " · задняя")
+        turning.plot(*front.T, color=color, lw=1.6, ls="--", label=angle_label + " · передняя")
+    turning.scatter([0, params.wheelbase], [0, 0], s=18, color="#182637", zorder=3)
     turning.set(
-        title="Поворот с постоянным рулём", xlabel="Координата x, м", ylabel="Координата y, м"
+        title="Траектории осей при повороте", xlabel="Координата x, м", ylabel="Координата y, м"
     )
     turning.set_aspect("equal", adjustable="datalim")
     turning.grid(alpha=0.16)
-    turning.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=8)
+    turning.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3, fontsize=8)
     fig.savefig(output / "dynamics.png")
     plt.close(fig)
     (output / "dynamics.json").write_text(
