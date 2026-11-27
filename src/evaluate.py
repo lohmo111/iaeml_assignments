@@ -258,8 +258,13 @@ def main():
     parser.add_argument("--n-seeds", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=240)
     parser.add_argument("--drift", action="store_true", help="Evaluate with experimental tire forces")
+    parser.add_argument(
+        "--legacy-powertrain", action="store_true", help="Use the original 6 m/s rear-drive tire experiment"
+    )
     parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args()
+    if args.legacy_powertrain and not args.drift:
+        parser.error("--legacy-powertrain requires --drift")
     if args.out_dir is None:
         args.out_dir = Path("runs/drift/evaluation" if args.drift else "artifacts/evaluation")
     if args.n_seeds < 1 or args.max_steps < 1 or args.seed_start < 0:
@@ -275,6 +280,8 @@ def main():
         for m in args.map_ids
     ]
     params = envs[0][0]
+    if args.legacy_powertrain:
+        params = params.legacy_powertrain()
     seeds = np.arange(args.seed_start, args.seed_start + args.n_seeds, dtype=np.uint32)
     rows = []
     for policy_name in args.policies:
@@ -302,8 +309,12 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
     write_csv(args.out_dir / "episodes.csv", rows)
     write_csv(args.out_dir / "summary.csv", groups)
+    environment = asdict(params)
+    if args.legacy_powertrain:
+        # The original transfer protocol predates selectable drive distribution.
+        environment.pop("front_drive_share")
     protocol = {
-        "environment": asdict(params),
+        "environment": environment,
         "maps": list(args.map_ids),
         "seed_start": args.seed_start,
         "seeds_per_map": args.n_seeds,

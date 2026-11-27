@@ -60,7 +60,16 @@ class RoboTaxiParams:
 
 @dataclass(frozen=True)
 class TireTaxiParams(RoboTaxiParams):
+    """Rear-biased all-wheel drive on the experimental tire surface."""
+
+    max_speed: float = 11.0
+    max_accel: float = 6.0
+    front_drive_share: float = 0.40
     tire_dynamics: bool = field(default=True, init=False)
+
+    def legacy_powertrain(self):
+        """Reproduce the 6 m/s rear-drive taxi used for the first tire experiment."""
+        return replace(self, max_speed=6.0, max_accel=3.5, front_drive_share=0.0)
 
 
 class RoboTaxiState(BaseEnvState):

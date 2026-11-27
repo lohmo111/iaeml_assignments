@@ -83,12 +83,15 @@ def choose_lanes(mask, yes, no):
     return jax.tree.map(select, yes, no)
 
 
-def make_update(config, env_params, optimizer):
+def make_update(
+    config, env_params, optimizer, *, step=RoboTaxiEnv.step, reset=RoboTaxiEnv.reset,
+    action_transform=None,
+):
     batch_size = config.num_envs * config.rollout
     batched_step = jax.vmap(
-        lambda key, state, action: RoboTaxiEnv.step(key, state, action, env_params)
+        lambda key, state, action: step(key, state, action, env_params)
     )
-    batched_reset = jax.vmap(lambda key, template: RoboTaxiEnv.reset(key, env_params, template))
+    batched_reset = jax.vmap(lambda key, template: reset(key, env_params, template))
 
     def update(runner, templates):
         weights = runner.weights
@@ -98,6 +101,8 @@ def make_update(config, env_params, optimizer):
             key, action_key, step_key, reset_key = jax.random.split(key, 4)
             mean, log_std = ppo.actor(weights, obs)
             action, latent, log_prob = ppo.sample_action(action_key, mean, log_std)
+            if action_transform is not None:
+                action = action_transform(action)
             value = ppo.critic(weights, obs)
             final_obs, next_state, reward, done, info = batched_step(
                 jax.random.split(step_key, config.num_envs), state, action

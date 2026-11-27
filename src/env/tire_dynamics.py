@@ -71,7 +71,9 @@ def advance_tire_vehicle(
 
     The pedal and steering target are each in [-1, 1]. The rear handbrake is in
     [0, 1]. At full application the rear axle slides with zero wheel rotation.
-    The ordinary pedal drives the rear axle or applies the service brake to both.
+    The ordinary pedal requests drive torque or applies the service brake to both
+    axles. The front drive fraction selects the powertrain. At full handbrake the
+    front drive is disconnected while the rear wheels are locked.
     """
     # The integrator's loop carry keeps one floating dtype for every substep,
     # including callers that supply integer initial coordinates or zero rates.
@@ -92,6 +94,7 @@ def advance_tire_vehicle(
     a, b = params.front_axle_offset, params.rear_axle_offset
     front_load = MASS * GRAVITY * b / params.wheelbase
     rear_load = MASS * GRAVITY * a / params.wheelbase
+    front_drive_share = getattr(params, "front_drive_share", 0.0)
     n = max(1, ceil(params.step_size / MAX_SUBSTEP))
     dt = params.step_size / n
 
@@ -131,11 +134,13 @@ def advance_tire_vehicle(
         rear_brake = (
             -braking_force * (1 - FRONT_BRAKE_SHARE) * jnp.clip(u / 0.12, -1.0, 1.0)
         )
+        front_drive = (1 - handbrake) * front_drive_share * traction
+        rear_drive = (1 - front_drive_share) * traction
         fx_front, fy_front = _rolling_tire_force(
-            front_along, front_across, front_brake, front_load, FRONT_STIFFNESS
+            front_along, front_across, front_drive + front_brake, front_load, FRONT_STIFFNESS
         )
         fx_rear, fy_rear = _rolling_tire_force(
-            u, rear_across, traction + rear_brake, rear_load, REAR_STIFFNESS
+            u, rear_across, rear_drive + rear_brake, rear_load, REAR_STIFFNESS
         )
 
         # A locked tire resists its entire contact velocity, in both axes.

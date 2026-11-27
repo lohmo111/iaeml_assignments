@@ -14,12 +14,12 @@ ACTION_DIM = 2
 LOG_2PI = math.log(2.0 * math.pi)
 
 
-def init_weights(key, observation_size, hidden_size=48):
+def init_weights(key, observation_size, hidden_size=48, *, action_size=ACTION_DIM):
     """Two independent tanh MLPs with a state-independent actor log deviation."""
     keys = iter(jax.random.split(key, 6))
     weights = {}
     for prefix, output_size, output_gain in (
-        ("actor", ACTION_DIM, 0.01),
+        ("actor", action_size, 0.01),
         ("critic", 1, 1.0),
     ):
         sizes = (observation_size, hidden_size, hidden_size, output_size)
@@ -29,7 +29,7 @@ def init_weights(key, observation_size, hidden_size=48):
                 next(keys), (n_in, n_out), jnp.float32
             )
             weights[f"{prefix}_{i}_bias"] = jnp.zeros(n_out, dtype=jnp.float32)
-    weights["log_std"] = jnp.full((ACTION_DIM,), -0.4, dtype=jnp.float32)
+    weights["log_std"] = jnp.full((action_size,), -0.4, dtype=jnp.float32)
     return weights
 
 

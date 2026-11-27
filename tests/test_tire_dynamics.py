@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from env.robotaxi import RoboTaxiParams
+from env.robotaxi import RoboTaxiParams, TireTaxiParams
 from env.tire_dynamics import (
     FRICTION,
     FRONT_STIFFNESS,
@@ -120,3 +120,40 @@ def test_keyboard_and_environment_ticks_agree_for_the_same_timed_inputs():
     fine = drive(start(5.8), jnp.asarray(np.repeat(coarse_actions, 6, axis=0)), PARAMS)
     np.testing.assert_allclose(fine.position[5::6], coarse.position, atol=0.02)
     np.testing.assert_allclose(fine.yaw_rate[5::6], coarse.yaw_rate, atol=0.025)
+
+
+def test_powered_car_reaches_its_higher_governor_and_accelerates_faster():
+    upgraded = TireTaxiParams(step_size=0.025)
+    legacy = upgraded.legacy_powertrain()
+    full_pedal = jnp.tile(jnp.array([1.0, 0.0, 0.0]), (240, 1))
+    old = drive(start(), full_pedal, legacy)
+    new = drive(start(), full_pedal, upgraded)
+    np.testing.assert_allclose(old.speed[-80:], 6, atol=1e-4)
+    np.testing.assert_allclose(new.speed[-80:], 11, atol=1e-4)
+
+    def seconds_to_six(speeds):
+        first = np.flatnonzero(np.asarray(speeds) >= 6 - 1e-4)[0]
+        return (first + 1) * upgraded.step_size
+
+    assert seconds_to_six(new.speed) == pytest.approx(1.125, abs=0.025)
+    assert seconds_to_six(old.speed) == pytest.approx(2.125, abs=0.025)
+    assert upgraded.front_drive_share == 0.4 and legacy.front_drive_share == 0.0
+    np.testing.assert_array_equal(new.position[:, 1], 0.0)
+
+
+def test_powered_handbrake_disconnects_drive_and_stops_only_on_the_rear_axle():
+    params = TireTaxiParams(step_size=0.025)
+    handbrake = jnp.tile(jnp.array([0.0, 0.0, 1.0]), (160, 1))
+    locked = drive(start(params.max_speed), handbrake, params)
+    throttle_locked = drive(start(params.max_speed), handbrake.at[:, 0].set(1.0), params)
+    np.testing.assert_allclose(locked.speed, throttle_locked.speed, rtol=0, atol=1e-6)
+    assert locked.speed[-1] == 0.0
+    np.testing.assert_allclose(locked.position[-1], [11.62, 0.0], atol=0.03)
+
+    # Compare the distance up to the first stop. Holding the opposite pedal
+    # for additional ticks selects reverse, while a held handbrake stays parked.
+    service_action = jnp.tile(jnp.array([-1.0, 0.0, 0.0]), (160, 1))
+    service = drive(start(params.max_speed), service_action, params)
+    first_stop = np.flatnonzero(service.speed == 0)[0]
+    np.testing.assert_allclose(service.position[first_stop], [8.52, 0.0], atol=0.03)
+    assert first_stop < np.flatnonzero(locked.speed == 0)[0]

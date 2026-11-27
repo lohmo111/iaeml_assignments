@@ -236,6 +236,8 @@ def main():
     params, initial = RoboTaxiEnv.init_params(
         jax.random.PRNGKey(0), map_id=MAP_ID, fps=HZ, max_steps=1440, tire_dynamics=True
     )
+    # This recorded keyboard profile was driven with the original 6 m/s powertrain.
+    params = params.legacy_powertrain()
     reset_key, dynamics_key, _ = jax.random.split(
         jax.random.fold_in(jax.random.PRNGKey(SEED), MAP_ID), 3
     )
