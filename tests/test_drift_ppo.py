@@ -29,9 +29,13 @@ def test_appending_lidar_preserves_the_pretrained_policy_and_value():
     observations = jax.random.uniform(jax.random.key(4), (10, 33))
     expanded = drift_ppo.add_sensor_inputs(weights, 33)
     original = observations[:, :17]
-    np.testing.assert_allclose(drift_ppo.policy_action(expanded, observations),
-                               drift_ppo.policy_action(weights, original), atol=1e-7)
-    np.testing.assert_allclose(ppo.critic(expanded, observations),
-                               ppo.critic(weights, original), atol=1e-6)
+    np.testing.assert_allclose(
+        drift_ppo.policy_action(expanded, observations),
+        drift_ppo.policy_action(weights, original),
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        ppo.critic(expanded, observations), ppo.critic(weights, original), atol=1e-6
+    )
     np.testing.assert_array_equal(expanded["actor_0_weight"][17:], 0.0)
     assert (expanded["log_std"] > weights["log_std"]).all()

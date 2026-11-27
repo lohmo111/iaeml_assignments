@@ -1,0 +1,29 @@
+{
+  "checkpoint_sha256": "9c54517ca70a19ec03fbf61427b078653e7d6a59e2724997d938929a6f76c12f",
+  "map_ids": [
+    0,
+    1,
+    2
+  ],
+  "seed_start": 54000,
+  "seeds_per_map": 32,
+  "control_hz": 10,
+  "time_limit_s": 36.0,
+  "smoothing_sigma_m": 1.25,
+  "turn_min_abs_curvature_per_m": 0.05,
+  "handbrake_active_above": 0.2,
+  "sector_metric": "Absolute curvature at the taxi's projected position before each action.",
+  "handbrake_fractions": "Applied pressure above threshold divided by executed steps in that sector.",
+  "sustained_slide": "At least 3 successive 0.10 s turning steps, with rear slip 18\u201365 degrees and body slip >=6 degrees out of the turn, yaw rate into it >0.18 rad/s, ground speed >=3 m/s and positive route advance >0.13 m per step.",
+  "moving_recovery": "After a sustained slide, a straight step with <=6 degrees rear slip, <=8 degrees body slip, heading dot route tangent >0.9, speed >=3 m/s, and no collision on that step.",
+  "actor_inputs": 33,
+  "observation": "17 motion/route inputs plus the current 16 normalized city lidar ranges.",
+  "intervention": "Set only the actor's third output to zero immediately before every street physics step.",
+  "paired_successes": {
+    "both": 31,
+    "policy_only": 65,
+    "handbrake_off_only": 0,
+    "neither": 0
+  },
+  "video_seed": 54000
+}

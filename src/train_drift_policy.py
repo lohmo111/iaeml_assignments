@@ -75,15 +75,18 @@ def validation_episode(weights, key, kind, direction, brake_enabled, *, env, str
             active & info["corner"],
             active & info["drift"],
             active & info["recovered"],
+            active & state.brake_slide,
             jnp.where(active, action[2], 0.0),
             jnp.where(active, reward, 0.0),
         )
         return (state, obs, active & ~done), record
 
-    _, (valid, success, corner, drift, recovered, pressure, reward) = jax.lax.scan(
-        step,
-        (state, obs, jnp.asarray(True)),
-        length=env.HORIZON,
+    _, (valid, success, corner, drift, recovered, loaded_slide, pressure, reward) = (
+        jax.lax.scan(
+            step,
+            (state, obs, jnp.asarray(True)),
+            length=env.HORIZON,
+        )
     )
     active_brake = pressure >= 0.25
     completed = success.any()
@@ -93,6 +96,7 @@ def validation_episode(weights, key, kind, direction, brake_enabled, *, env, str
         "success": completed,
         "controlled": controlled,
         "with_brake": controlled & used_in_corner,
+        "with_loaded_brake": controlled & loaded_slide.any(),
         "corner_use": used_in_corner,
         "brake_duty": active_brake.sum() / jnp.maximum(valid.sum(), 1),
         "outside_corner_duty": (active_brake & ~corner).sum()
@@ -101,8 +105,12 @@ def validation_episode(weights, key, kind, direction, brake_enabled, *, env, str
     }
 
 
-def make_validation(env=drift_course, street=False):
-    seeds_used = CITY_VALIDATION_SEEDS if street else VALIDATION_SEEDS
+def make_validation(env=drift_course, street=False, seeds=None):
+    seeds_used = (
+        (CITY_VALIDATION_SEEDS if street else VALIDATION_SEEDS)
+        if seeds is None
+        else seeds
+    )
     directions = (0,) if street else (-1, 1)
     labels = ("map0", "map1", "map2") if street else ("sharp", "gentle", "straight")
     cases = [
@@ -148,6 +156,64 @@ def make_validation(env=drift_course, street=False):
         return dict(score=score, **values)
 
     return compare
+
+
+def select_street_checkpoint(output):
+    """Use a wider development panel for the candidate chosen for publication."""
+    from env import drift_city_training as env
+
+    env.prepare()
+    meta = json.loads((output / "training_run.json").read_text(encoding="utf-8"))
+    if meta["domain"] != "street":
+        raise ValueError("The extended city comparison requires a city training run")
+    seeds = tuple(range(32100, 32132))
+    validate = make_validation(env, street=True, seeds=seeds)
+    winner, writer = None, None
+    with (output / "street_validation.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as stream:
+        for path in sorted((output / "checkpoints").glob("update_*.npz")):
+            weights, checkpoint = ppo.load_checkpoint(path)
+            update = checkpoint["update"]
+            if update < meta["select_after_update"]:
+                continue
+            report = validate(weights)
+            labels = ("map0", "map1", "map2")
+            goals = [report[f"policy_{m}_success"] for m in labels]
+            joint = [report[f"policy_{m}_with_loaded_brake"] for m in labels]
+            outside = [report[f"policy_{m}_outside_corner_duty"] for m in labels]
+            score = float(
+                6 * np.mean(goals)
+                + 2 * min(goals)
+                + 2 * np.mean(joint)
+                - np.mean(outside)
+            )
+            row = dict(update=update, full_start_score=score, **report)
+            writer = write_row(stream, writer, row)
+            if winner is None or score >= winner["full_start_score"]:
+                winner = row
+                shutil.copyfile(path, output / "ppo_city.npz")
+            print(
+                f"candidate {update} | goals {goals}, controlled with rear brake {joint}",
+                flush=True,
+            )
+    if winner is None:
+        raise ValueError("No eligible checkpoints are present in the run directory")
+    summary = {
+        "development_seeds": seeds,
+        "episodes": 3 * len(seeds),
+        "checkpoint_rule": "6 times average map arrival rate + 2 times the lowest map arrival rate + "
+        "2 times average rate of arrival after a loaded rear-brake slide and recovery "
+        "- average brake duty outside mapped turns. Latest eligible snapshot wins ties.",
+        "selected": winner,
+        "selected_sha256": hashlib.sha256(
+            (output / "ppo_city.npz").read_bytes()
+        ).hexdigest(),
+    }
+    (output / "street_selection.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    return summary
 
 
 def write_row(stream, writer, row):
@@ -346,6 +412,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("runs/drift-ppo"))
     parser.add_argument("--domain", choices=("course", "street"), default="course")
+    parser.add_argument(
+        "--select-city-checkpoint",
+        action="store_true",
+        help="Rescore completed city checkpoints on 32 development seeds per map",
+    )
     parser.add_argument("--save-every", type=int, default=24)
     parser.add_argument("--select-after", type=int, default=0)
     parser.add_argument("--warm-start", type=Path)
@@ -366,6 +437,9 @@ def main():
         )
     args = vars(parser.parse_args())
     output = args.pop("output")
+    if args.pop("select_city_checkpoint"):
+        select_street_checkpoint(output)
+        return
     every = args.pop("save_every")
     select_after = args.pop("select_after")
     warm_start = args.pop("warm_start")

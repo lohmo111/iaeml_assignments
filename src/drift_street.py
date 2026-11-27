@@ -1,9 +1,10 @@
-"""Evaluate the powered-car drift actor on the three taxi maps without fine-tuning."""
+"""Evaluate a bend or city PPO checkpoint on the three original taxi maps."""
 
 import argparse
 import csv
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -11,14 +12,13 @@ import imageio_ffmpeg
 import jax
 import jax.numpy as jnp
 import numpy as np
-from PIL import ImageDraw
 
 from algorithms.drift_ppo import policy_action
 from algorithms.ppo import load_checkpoint
 from env.drift_course import LOOKAHEAD, driving_observation, left_of
 from env.robotaxi import RoboTaxiEnv
 from env.tire_dynamics import TireMotion, rear_slip_angle
-from record import BACK, FRAME_SIZE, MUTED, font, interpolate_motion, render_frame
+from record import FRAME_SIZE, interpolate_motion, render_frame
 
 HZ = 10
 HORIZON = 360
@@ -27,7 +27,7 @@ TURN_CURVATURE = 0.05
 ACTIVE_HANDBRAKE = 0.2
 CURVATURE_LOOKAHEAD = jnp.array([0.0, 3.0, 8.0], jnp.float32)
 MAP_IDS = (0, 1, 2)
-CHECKPOINT = Path("artifacts/drift_policy/ppo_drift.npz")
+CITY_CHECKPOINT = Path(__file__).resolve().parents[1] / "artifacts/drift_policy/city/ppo_drift.npz"
 
 
 class StreetRoute(NamedTuple):
@@ -314,20 +314,17 @@ def video_frame(params, state, native_obs, action, trail, map_id, seed, status):
         map_id=map_id,
         seed=seed,
         outcome=status,
-    )
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((32, 563, 1105, 591), fill=BACK)
-    draw.text(
-        (38, 567),
-        "Тягу, руль и ручник выбирает PPO.  Жёлтая стрелка показывает скорость кузова.",
-        fill=MUTED,
-        font=font(14),
+        control_hint="Тягу, руль и ручник выбирает PPO.  Жёлтая стрелка показывает скорость кузова.",
     )
     return image.tobytes()
 
 
-def write_video(path, weights, maps, seed):
+def write_video(path, weights, maps, seeds, rows):
     """Show the first predeclared seed on each map, including its actual outcome."""
+    seed = int(seeds[0])
+    expected = {
+        r["map_id"]: r for r in rows if r["seed"] == seed and r["mode"] == "policy"
+    }
     fps = 20
     writer = imageio_ffmpeg.write_frames(
         str(path),
@@ -340,13 +337,23 @@ def write_video(path, weights, maps, seed):
         output_params=["-movflags", "+faststart", "-threads", "2"],
     )
     writer.send(None)
-    params = maps[0][0]
-    step = jax.jit(
-        lambda w, s, route, key, obs: actor_step(w, s, route, params, key, True, obs)
-    )
+    physics = maps[0][0]
+
+    def step_one(w, state, route, key, obs):
+        return actor_step(
+            w, state, route, physics, jax.random.fold_in(key, state.time), True, obs
+        )
+
+    # Match the evaluation batch so XLA uses the same matrix products for the actor.
+    step = jax.jit(jax.vmap(step_one, in_axes=(None, 0, None, 0, 0)))
     try:
         for map_id, (params, template, route) in enumerate(maps):
-            state, obs, key = case_start(template, params, map_id, seed)
+            states, observations, keys = jax.vmap(
+                partial(case_start, template, params, map_id)
+            )(seeds)
+            state, obs = jax.device_get(
+                jax.tree.map(lambda a: a[0], (states, observations))
+            )
             trail = [np.asarray(state.agent_pos)]
             opening = video_frame(
                 params, state, obs, np.zeros(3), trail, map_id, seed, "Running"
@@ -354,9 +361,13 @@ def write_video(path, weights, maps, seed):
             for _ in range(fps // 2):
                 writer.send(opening)
             for _ in range(HORIZON):
-                ordinary_key = jax.random.fold_in(key, state.time)
-                after, native_obs, _, finished, info, action, _ = jax.device_get(
-                    step(weights, state, route, ordinary_key, obs)
+                states, observations, _, dones, infos, actions, _ = step(
+                    weights, states, route, keys, observations
+                )
+                after, native_obs, finished, info, action = jax.device_get(
+                    jax.tree.map(
+                        lambda a: a[0], (states, observations, dones, infos, actions)
+                    )
                 )
                 status = (
                     "Goal reached"
@@ -383,16 +394,30 @@ def write_video(path, weights, maps, seed):
                 trail.append(np.asarray(after.agent_pos))
                 state, obs = after, native_obs
                 if finished:
+                    row = expected[map_id]
+                    if (
+                        int(state.time) != row["turn_steps"] + row["straight_steps"]
+                        or bool(info["success"]) != row["success"]
+                        or bool(info["collision"]) != row["collision"]
+                        or bool(info["truncated"]) != row["timeout"]
+                    ):
+                        raise RuntimeError(
+                            f"video replay disagrees with evaluation on map {map_id}, seed {seed}"
+                        )
                     for _ in range(fps):
                         writer.send(frame)
                     break
+            else:
+                raise RuntimeError(
+                    f"missing terminal state on map {map_id}, seed {seed}"
+                )
     finally:
         writer.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
+    parser.add_argument("--checkpoint", type=Path, default=CITY_CHECKPOINT)
     parser.add_argument("--seed-start", type=int, default=54000)
     parser.add_argument("--seeds", type=int, default=32)
     parser.add_argument("--output-dir", type=Path, default=Path("runs/drift/streets"))
@@ -484,7 +509,7 @@ def main():
         json.dumps(details, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
     if args.video:
-        write_video(args.output_dir / "city.mp4", weights, maps, int(seeds[0]))
+        write_video(args.output_dir / "city.mp4", weights, maps, seeds, rows)
     for group in groups:
         if group["map_id"] == "all":
             print(json.dumps(group), flush=True)

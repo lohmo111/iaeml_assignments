@@ -139,6 +139,7 @@ def render_frame(
     seed,
     outcome="Running",
     episode_return=0.0,
+    control_hint=None,
 ):
     """Render the current physical state and the control used to reach it as an RGB image."""
     image = Image.new("RGB", FRAME_SIZE, BACK)
@@ -299,8 +300,8 @@ def render_frame(
         legend += (("Velocity", VELOCITY),)
         draw.text(
             (38, 567),
-            "W/S  drive / reverse       A/D  steer       Space  brake       Shift  rear handbrake"
-            "       R  restart       Esc  quit",
+            control_hint or ("W/S  drive / reverse       A/D  steer       Space  brake       Shift  rear handbrake"
+                             "       R  restart       Esc  quit"),
             font=font(14),
             fill=MUTED,
         )
