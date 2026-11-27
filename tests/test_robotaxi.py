@@ -254,6 +254,39 @@ def test_swept_contact_uses_both_radii_and_checks_the_transition(maps):
     assert not RoboTaxiEnv.step(KEY, safe, jnp.array([1.0, 0.0]), params)[3]
 
 
+def test_tire_model_keeps_the_policy_interface_and_clears_motion_at_reset(maps):
+    params, template = RoboTaxiEnv.init_params(KEY, map_id=0, tire_dynamics=True)
+    obs, initial = RoboTaxiEnv.reset(KEY, params, template)
+    baseline_obs, _ = RoboTaxiEnv.reset(KEY, *maps[0])
+    np.testing.assert_array_equal(obs, baseline_obs)
+    moving = replace(
+        initial, speed=jnp.float32(4), lateral_speed=jnp.float32(1), yaw_rate=jnp.float32(-0.4)
+    )
+    action = jnp.array([0.6, -0.3])
+    two = RoboTaxiEnv.step(KEY, moving, action, params)
+    three = RoboTaxiEnv.step(KEY, moving, jnp.append(action, 0.0), params)
+    for left, right in zip(jax.tree.leaves(two), jax.tree.leaves(three), strict=True):
+        np.testing.assert_array_equal(left, right)
+    repeated_obs, restored = RoboTaxiEnv.reset(KEY, params, two[1])
+    np.testing.assert_array_equal(repeated_obs, obs)
+    assert restored.speed == restored.lateral_speed == restored.yaw_rate == 0.0
+
+
+def test_sliding_taxi_can_hit_a_wall_sideways_while_its_nose_points_parallel():
+    params, template = RoboTaxiEnv.init_params(KEY, map_id=0, fps=40, tire_dynamics=True)
+    state = replace(
+        _empty_fixture(params, template),
+        agent_pos=jnp.array([20.0, params.vehicle_radius + 0.04]),
+        speed=jnp.float32(3.0),
+        lateral_speed=jnp.float32(-3.0),
+    )
+    _, slid, _, done, info = RoboTaxiEnv.step(KEY, state, jnp.zeros(3), params)
+    assert slid.agent_pos[1] < params.vehicle_radius
+    assert done and info["collision"] and info["clearance"] < 0
+    gripping = replace(state, lateral_speed=jnp.float32(0.0))
+    assert not RoboTaxiEnv.step(KEY, gripping, jnp.zeros(3), params)[3]
+
+
 @pytest.mark.parametrize("gap", [-0.01, 0.0, 0.01])
 def test_contact_boundaries_at_all_four_walls_obstacle_and_goal(maps, gap):
     params, template = maps[0]

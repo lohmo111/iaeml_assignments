@@ -257,8 +257,11 @@ def main():
     parser.add_argument("--seed-start", type=int, default=TEST_SEED)
     parser.add_argument("--n-seeds", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=240)
-    parser.add_argument("--out-dir", type=Path, default=Path("artifacts/evaluation"))
+    parser.add_argument("--drift", action="store_true", help="Evaluate with experimental tire forces")
+    parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args()
+    if args.out_dir is None:
+        args.out_dir = Path("runs/drift/evaluation" if args.drift else "artifacts/evaluation")
     if args.n_seeds < 1 or args.max_steps < 1 or args.seed_start < 0:
         parser.error("The seed count and horizon must be positive and the first seed nonnegative.")
     if args.seed_start + args.n_seeds > 2**32:
@@ -266,7 +269,9 @@ def main():
     if len(set(args.map_ids)) != len(args.map_ids) or len(set(args.policies)) != len(args.policies):
         parser.error("Each map and policy should be included only once.")
     envs = [
-        RoboTaxiEnv.init_params(jax.random.PRNGKey(0), map_id=m, max_steps=args.max_steps)
+        RoboTaxiEnv.init_params(
+            jax.random.PRNGKey(0), map_id=m, max_steps=args.max_steps, tire_dynamics=args.drift
+        )
         for m in args.map_ids
     ]
     params = envs[0][0]
@@ -323,6 +328,11 @@ def main():
     }
     if any(p in args.policies for p in ("ppo", LIDAR_ABLATION)):
         protocol["checkpoint_sha256"] = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
+    if args.drift:
+        protocol["tire_experiment"] = (
+            "Transfer to planar tire dynamics with the same 24 observations and two control inputs. "
+            "The optional rear handbrake stays released."
+        )
     if LIDAR_ABLATION in args.policies:
         protocol["ppo_no_lidar"] = (
             "Same frozen PPO parameters and dynamics. At inference replace all 16 normalized lidar "

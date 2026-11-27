@@ -4,9 +4,10 @@ Coordinates are Cartesian metres. The action is (longitudinal command, steering
 command), both in [-1, 1]. Map construction is outside the simulation loop.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from math import hypot, isfinite, pi
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +15,7 @@ import numpy as np
 
 from env.base import RADIUS, BaseEnv, BaseEnvState
 from env.tasks import MAPS
+from env.tire_dynamics import advance_tire_vehicle
 
 CELL_SIZE = 3.0
 # In the four-car crossing, a regular three-metre lattice leaves no route
@@ -49,10 +51,16 @@ class RoboTaxiParams:
     max_reverse_speed: float = 2.0
     max_reverse_accel: float = 2.0
     vehicle_radius: float = 2.0
+    tire_dynamics: ClassVar[bool] = False
 
     @property
     def front_axle_offset(self):
         return self.wheelbase - self.rear_axle_offset
+
+
+@dataclass(frozen=True)
+class TireTaxiParams(RoboTaxiParams):
+    tire_dynamics: bool = field(default=True, init=False)
 
 
 class RoboTaxiState(BaseEnvState):
@@ -68,6 +76,13 @@ class RoboTaxiState(BaseEnvState):
     traffic_phase: jax.Array
     path_arclength: jax.Array
     route_potential: jax.Array
+
+
+class TireTaxiState(RoboTaxiState):
+    """Body-frame speeds at the centre of mass and yaw rate about the vertical axis."""
+
+    lateral_speed: jax.Array = field(default_factory=lambda: jnp.float32(0))
+    yaw_rate: jax.Array = field(default_factory=lambda: jnp.float32(0))
 
 
 def advance_vehicle(position, forward, speed, steering, action, params):
@@ -96,6 +111,46 @@ def advance_vehicle(position, forward, speed, steering, action, params):
     next_position = position + chord * middle
     next_forward = jnp.cos(yaw_change) * forward + jnp.sin(yaw_change) * left
     return next_position, next_forward, next_speed, next_steering
+
+
+def _advance_car(state, action, params):
+    if params.tire_dynamics:
+        action = jnp.asarray(action)
+        if action.shape not in ((2,), (3,)):
+            raise ValueError("expected (pedal, steering) with an optional rear handbrake")
+        handbrake = action[2] if action.shape == (3,) else 0.0
+        motion = advance_tire_vehicle(
+            state.agent_pos,
+            state.agent_forward_dir,
+            state.speed,
+            state.steering,
+            state.lateral_speed,
+            state.yaw_rate,
+            action[:2],
+            params,
+            handbrake=handbrake,
+        )
+        return replace(
+            state,
+            agent_pos=motion.position,
+            agent_forward_dir=motion.forward,
+            speed=motion.speed,
+            steering=motion.steering,
+            lateral_speed=motion.lateral_speed,
+            yaw_rate=motion.yaw_rate,
+        )
+
+    rear_displacement, forward, speed, steering = advance_vehicle(
+        jnp.zeros_like(state.agent_pos), state.agent_forward_dir, state.speed, state.steering,
+        action, params,
+    )
+    # Body centre equals rear axle position plus the fixed offset along the heading.
+    position = state.agent_pos + (
+        rear_displacement + params.rear_axle_offset * (forward - state.agent_forward_dir)
+    )
+    return replace(
+        state, agent_pos=position, agent_forward_dir=forward, speed=speed, steering=steering
+    )
 
 
 def _layout(map_id):
@@ -312,6 +367,7 @@ class RoboTaxiEnv(BaseEnv):
         num_ray_sensors=16,
         fov=pi,
         fps=None,
+        tire_dynamics=False,
     ):
         """Build the map and route once. Use reset(key, params, template) per episode."""
         del key  # Map templates are deterministic; episode variation belongs in reset.
@@ -332,7 +388,8 @@ class RoboTaxiEnv(BaseEnv):
             raise ValueError("fov is a half angle in radians in the interval (0, pi]")
         if fps is not None and (not isfinite(fps) or fps <= 0):
             raise ValueError("fps must be positive")
-        params = RoboTaxiParams(
+        params_type = TireTaxiParams if tire_dynamics else RoboTaxiParams
+        params = params_type(
             max_steps_in_episode=max_steps,
             path_length=path_length,
             step_size=0.15 if fps is None else 1.0 / fps,
@@ -378,7 +435,8 @@ class RoboTaxiEnv(BaseEnv):
         forward = (target - start) / jnp.linalg.norm(target - start)
         phase = jnp.zeros(2, jnp.float32)
         moving, velocities = _traffic(anchors, axes, phase, 0.0)
-        state = RoboTaxiState(
+        state_type = TireTaxiState if tire_dynamics else RoboTaxiState
+        state = state_type(
             time=jnp.array(0, jnp.int32),
             goal_pos=goal,
             agent_pos=start,
@@ -404,7 +462,6 @@ class RoboTaxiEnv(BaseEnv):
     @partial(jax.jit, static_argnames=("params",))
     def reset_state(key, params, template):
         """Sample a nearby start, route-relative heading and two traffic phases."""
-        del params
         samples = jax.random.uniform(key, (5,), minval=-1.0, maxval=1.0)
         position = template.path_array[0] + START_POSITION_JITTER * samples[:2]
         target, potential = _route_cue(position, template.path_array, template.path_arclength)
@@ -412,6 +469,8 @@ class RoboTaxiEnv(BaseEnv):
         yaw = jnp.arctan2(aim[1], aim[0]) + 0.40 * samples[2]
         phase = jnp.pi * samples[3:]
         moving, velocity = _traffic(template.moving_centres, template.moving_axes, phase, 0.0)
+        if params.tire_dynamics:
+            template = replace(template, lateral_speed=jnp.float32(0), yaw_rate=jnp.float32(0))
         return replace(
             template,
             time=jnp.array(0, jnp.int32),
@@ -460,18 +519,8 @@ class RoboTaxiEnv(BaseEnv):
         params = _required_argument("env_params", env_params, params)
         if action is None:
             raise TypeError("missing required argument 'action'")
-        rear_displacement, forward, speed, steering = advance_vehicle(
-            jnp.zeros_like(state.agent_pos),
-            state.agent_forward_dir,
-            state.speed,
-            state.steering,
-            action,
-            params,
-        )
-        # The rigid body centre is rear_position + rear_axle_offset * forward.
-        position = state.agent_pos + (
-            rear_displacement + params.rear_axle_offset * (forward - state.agent_forward_dir)
-        )
+        moved = _advance_car(state, action, params)
+        position = moved.agent_pos
         time = state.time + 1
         moving, velocity = _traffic(
             state.moving_centres,
@@ -504,15 +553,11 @@ class RoboTaxiEnv(BaseEnv):
         # Potential differences reward following a detour before the goal is visible.
         reward = 0.6 * (potential - state.route_potential) - 0.02
         reward -= 0.08 * jnp.clip(1.0 - clearance / 0.8, 0.0, 1.0)
-        reward -= 0.005 * jnp.abs(steering - state.steering) / params.max_steer
+        reward -= 0.005 * jnp.abs(moved.steering - state.steering) / params.max_steer
         reward += 15.0 * success - 12.0 * collision
         following = replace(
-            state,
+            moved,
             time=time,
-            agent_pos=position,
-            agent_forward_dir=forward,
-            speed=speed,
-            steering=steering,
             kinematic_obstacles=moving,
             kinematic_obst_velocities=velocity,
             route_potential=potential,

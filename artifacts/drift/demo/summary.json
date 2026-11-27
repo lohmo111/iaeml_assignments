@@ -1,0 +1,34 @@
+{
+  "map_id": 0,
+  "seed": 10000,
+  "physics_hz": 40,
+  "video_fps": 20,
+  "duration_s": 5.4,
+  "handbrake_release_s": 4.5,
+  "cases": {
+    "control": {
+      "peak_abs_rear_slip_deg": 10.27473126185199,
+      "rear_peak_at_s": 3.8,
+      "peak_abs_body_slip_deg": 11.665564013546064,
+      "recovery_after_release_s": 0.0,
+      "recovery_ground_speed_m_s": 4.758040742146572,
+      "end_ground_speed_m_s": 5.752020835876466,
+      "end_abs_rear_slip_deg": 5.957960062610935e-07,
+      "min_clearance_m": 0.5997505187988281,
+      "any_collision": false,
+      "any_done": false
+    },
+    "handbrake": {
+      "peak_abs_rear_slip_deg": 43.768101503346415,
+      "rear_peak_at_s": 4.275,
+      "peak_abs_body_slip_deg": 23.72697462398144,
+      "recovery_after_release_s": 0.225,
+      "recovery_ground_speed_m_s": 2.12691148258559,
+      "end_ground_speed_m_s": 3.7183566093444824,
+      "end_abs_rear_slip_deg": 9.647894570751432e-09,
+      "min_clearance_m": 0.704963207244873,
+      "any_collision": false,
+      "any_done": false
+    }
+  }
+}

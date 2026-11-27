@@ -1,0 +1,53 @@
+{
+  "environment": {
+    "max_steps_in_episode": 240,
+    "step_size": 0.15,
+    "wheelbase": 3.2,
+    "max_speed": 6.0,
+    "max_accel": 3.5,
+    "max_brake": 5.0,
+    "rolling_resistance": 0.18,
+    "drag": 0.035,
+    "max_steer": 0.65,
+    "max_steer_rate": 2.4,
+    "perception_radius": 10.0,
+    "num_ray_sensors": 16,
+    "agent_FOV": 3.141592653589793,
+    "path_length": 96,
+    "map_height_width": [
+      28,
+      63
+    ],
+    "rear_axle_offset": 1.6,
+    "track_width": 1.48,
+    "max_reverse_speed": 2.0,
+    "max_reverse_accel": 2.0,
+    "vehicle_radius": 2.0,
+    "tire_dynamics": true
+  },
+  "maps": [
+    0,
+    1,
+    2
+  ],
+  "seed_start": 10000,
+  "seeds_per_map": 32,
+  "max_steps": 240,
+  "policies": [
+    "ppo"
+  ],
+  "case_key": "fold_in(PRNGKey(seed), map_id); split into reset, dynamics and policy keys",
+  "template_key": 0,
+  "step_keys": "fold_in(stream_key, step_index) with index starting at zero",
+  "random_policy": "Independent uniform longitudinal and steering commands on [-1,1] at each step.",
+  "reference_policy": "Observation-only pure pursuit of a body-centre waypoint with rear-axle kinematics. Front-quarter lidar biases steering away from nearby surfaces. The controller checks candidate arcs using the taxi radius and brakes according to the free path.",
+  "ppo_policy": "Deterministic tanh of the actor's Gaussian mean.",
+  "returns": "Undiscounted sum, including the terminal transition.",
+  "min_clearance": "Minimum signed taxi-to-obstacle or taxi-to-wall surface gap, swept per step.",
+  "intervals": "Wilson 95% per map; variability over reset seeds for one policy checkpoint.",
+  "distance_unit": "m",
+  "jax": "0.6.2",
+  "backend": "cpu",
+  "checkpoint_sha256": "943c959fc3f66ed88a3fdf29223428dd4048bcc00a7214f1e7ef2c27a6fe2e41",
+  "tire_experiment": "Transfer to planar tire dynamics with the same 24 observations and two control inputs. The optional rear handbrake stays released."
+}

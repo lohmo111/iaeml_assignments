@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from env.robotaxi import RoboTaxiEnv, ray_angles
+from env.robotaxi import RoboTaxiEnv, TireTaxiState, ray_angles
+from env.tire_dynamics import rear_slip_angle
 from evaluate import (
     CHECKPOINT,
     MAP_IDS,
@@ -40,6 +41,7 @@ MOVING = "#f09a63"
 GOAL = "#8ce2a4"
 TAXI = PAINT
 COLLISION = "#ff9d91"
+VELOCITY = "#ffdc73"
 
 
 @lru_cache(maxsize=16)
@@ -69,6 +71,23 @@ def signed_control(draw, x, y, width, title, value):
     draw.line((middle, y + 26, middle, y + 38), fill=MUTED, width=1)
 
 
+def velocity_arrow(draw, start, end):
+    start, end = np.asarray(start), np.asarray(end)
+    direction = end - start
+    length = float(np.linalg.norm(direction))
+    if length < 4:
+        return
+    unit = direction / length
+    normal = np.array([-unit[1], unit[0]])
+    head = min(7.0, length * 0.45)
+    base = end - head * unit
+    draw.line((tuple(start), tuple(end)), fill=VELOCITY, width=2)
+    draw.polygon(
+        [tuple(end), tuple(base + 0.5 * head * normal), tuple(base - 0.5 * head * normal)],
+        fill=VELOCITY,
+    )
+
+
 @lru_cache(maxsize=16)
 def _display_bearings(params):
     return np.asarray(ray_angles(params))
@@ -89,6 +108,12 @@ def interpolate_motion(previous_state, next_state, previous_observation, next_ob
     after = np.asarray(next_state.agent_forward_dir)
     turn = math.atan2(before[0] * after[1] - before[1] * after[0], before @ after)
     yaw = math.atan2(before[1], before[0]) + t * turn
+    slip_values = {}
+    if isinstance(previous_state, TireTaxiState):
+        slip_values = {
+            "lateral_speed": blend(previous_state.lateral_speed, next_state.lateral_speed),
+            "yaw_rate": blend(previous_state.yaw_rate, next_state.yaw_rate),
+        }
     state = replace(
         previous_state,
         time=blend(previous_state.time, next_state.time),
@@ -97,6 +122,7 @@ def interpolate_motion(previous_state, next_state, previous_observation, next_ob
         steering=blend(previous_state.steering, next_state.steering),
         speed=blend(previous_state.speed, next_state.speed),
         kinematic_obstacles=blend(previous_state.kinematic_obstacles, next_state.kinematic_obstacles),
+        **slip_values,
     )
     return state, blend(previous_observation, next_observation)
 
@@ -193,7 +219,7 @@ def render_frame(
     direction = np.asarray(state.agent_forward_dir)
     heading = math.atan2(direction[1], direction[0])
     obs = np.asarray(observation)
-    senses = obs[8:] * params.perception_radius
+    senses = obs[8 : 8 + params.num_ray_sensors] * params.perception_radius
     for bearing, distance in zip(_display_bearings(params), senses):
         angle = heading + float(bearing)
         end = position + distance * np.array([math.cos(angle), math.sin(angle)])
@@ -205,6 +231,15 @@ def render_frame(
     steering = float(state.steering)
     speed = float(state.speed)
     draw_taxi(image, xy(position), scale, heading, steering, params, reversing=speed < 0)
+    if params.tire_dynamics:
+        lateral = float(state.lateral_speed)
+        yaw_rate = float(state.yaw_rate)
+        leftward = np.array([-direction[1], direction[0]])
+        velocity = speed * direction + lateral * leftward
+        # Draw 0.7 s of current velocity, shortening the arrow at a wall along its own line.
+        edge = np.where(velocity >= 0, np.asarray(state.bounds) - position, position)
+        horizon = np.clip(np.min(edge / np.maximum(np.abs(velocity), 1e-7)), 0, 0.7)
+        velocity_arrow(draw, xy(position), xy(position + horizon * velocity))
 
     draw.line((826, 124, 826, 494), fill=GRID, width=1)
     left_panel, right_panel = 852, 1088
@@ -214,8 +249,10 @@ def render_frame(
     draw.ellipse((left_panel, 128, left_panel + 9, 137), fill=status_color)
     draw.text((left_panel + 17, 119), outcome, font=font(19, True), fill=status_color)
     travel = "Reverse" if speed < 0 else "Forward" if speed > 0 else "Stopped"
-    draw.text((left_panel, 158), f"Speed  /  {travel}", font=font(14), fill=MUTED)
-    draw.text((left_panel, 177), f"{speed:z.1f} m/s", font=font(28, True), fill=TEXT)
+    speed_label = "Ground speed" if params.tire_dynamics else f"Speed  /  {travel}"
+    shown_speed = math.hypot(speed, lateral) if params.tire_dynamics else speed
+    draw.text((left_panel, 158), speed_label, font=font(14), fill=MUTED)
+    draw.text((left_panel, 177), f"{shown_speed:z.1f} m/s", font=font(28, True), fill=TEXT)
     draw.text((left_panel, 220), "Wheel angle", font=font(14), fill=MUTED)
     draw.text((left_panel, 240), f"{math.degrees(steering):+.1f}°", font=font(22, True), fill=TEXT)
     # The map uses actual metres. The panel fits the whole car with its nose up.
@@ -231,6 +268,16 @@ def render_frame(
         ("Step", f"{step} / {params.max_steps_in_episode}"),
         ("Return", f"{episode_return:+.2f}"),
     )
+    if params.tire_dynamics:
+        rear_speed = math.hypot(speed, lateral - params.rear_axle_offset * yaw_rate)
+        angle = math.degrees(float(rear_slip_angle(speed, lateral, yaw_rate, params)))
+        handbrake = float(action[2]) if len(action) > 2 else 0.0
+        rows = (
+            ("Rear slip angle", f"{angle:+.1f}°" if rear_speed >= 0.25 else "—"),
+            ("Yaw rate", f"{math.degrees(yaw_rate):+.1f}°/s"),
+            ("Rear handbrake", f"{handbrake:.0%}"),
+            ("Simulated time", f"{float(state.time) * params.step_size:.2f} s"),
+        )
     for i, (name, value) in enumerate(rows):
         y = 282 + i * 23
         draw.text((left_panel, y), name, font=font(15), fill=MUTED)
@@ -248,6 +295,15 @@ def render_frame(
         ("Planned route", ROUTE),
         ("Lidar", RAY),
     )
+    if params.tire_dynamics:
+        legend += (("Velocity", VELOCITY),)
+        draw.text(
+            (38, 567),
+            "W/S  drive / reverse       A/D  steer       Space  brake       Shift  rear handbrake"
+            "       R  restart       Esc  quit",
+            font=font(14),
+            fill=MUTED,
+        )
     x = 38
     for title, color in legend:
         if title == "Taxi / trail":
@@ -257,6 +313,8 @@ def render_frame(
             draw.line((x, 549, x + 19, 549), fill=color, width=3)
             if title == "Planned route":
                 draw.line((x + 7, 549, x + 10, 549), fill=BACK, width=3)
+        elif title == "Velocity":
+            velocity_arrow(draw, (x, 549), (x + 20, 549))
         else:
             draw.ellipse((x + 3, 543, x + 15, 555), fill=color)
         draw.text((x + 25, 538), title, font=font(15), fill=MUTED)

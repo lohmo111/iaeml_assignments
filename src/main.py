@@ -24,22 +24,42 @@ def run_course_example():
     PygameFrontend(env, params, initial, eval_mode=False).run()
 
 
-def drive_robotaxi(map_id, seed):
+def read_driving_keys(events, *, capture_taps):
+    import pygame
+
+    keys = pygame.key.get_pressed()
+    # Keep taps that started and finished between two drift-mode frames.
+    tapped = {e.key for e in events if e.type == pygame.KEYDOWN} if capture_taps else set()
+
+    def down(*bindings):
+        return any(keys[key] or key in tapped for key in bindings)
+
+    drive = int(down(pygame.K_w, pygame.K_UP)) - int(down(pygame.K_s, pygame.K_DOWN))
+    steer = int(down(pygame.K_a, pygame.K_LEFT)) - int(down(pygame.K_d, pygame.K_RIGHT))
+    return drive, steer, down(pygame.K_SPACE), down(pygame.K_LSHIFT, pygame.K_RSHIFT)
+
+
+def drive_robotaxi(map_id, seed, *, drift=False):
     import jax
     import jax.numpy as jnp
     import numpy as np
     import pygame
 
     from env.robotaxi import RoboTaxiEnv
+    from keyboard_controls import DriftKeyboard
     from record import interpolate_motion, render_frame
 
-    params, initial = RoboTaxiEnv.init_params(jax.random.PRNGKey(0), map_id=map_id)
+    # At 40 Hz a quick tap reaches the tires in one 25 ms tick.
+    options = {"tire_dynamics": True, "fps": 40, "max_steps": 1440} if drift else {}
+    params, initial = RoboTaxiEnv.init_params(jax.random.PRNGKey(0), map_id=map_id, **options)
     pygame.display.init()
     clock = pygame.time.Clock()
     screen = None
     frames_per_step = max(1, round(40 * params.step_size))
     display_fps = round(frames_per_step / params.step_size)
     caption = "Robo-taxi | W forward / S reverse | Space brake | A/D steer | R restart | Esc quit"
+    if drift:
+        caption = "Robo-taxi | Tire dynamics | Space brake | Shift rear handbrake"
     pygame.display.set_caption(caption)
     try:
         while True:
@@ -49,7 +69,8 @@ def drive_robotaxi(map_id, seed):
             trail = [np.asarray(state.agent_pos)]
             previous_state, previous_obs = state, obs
             frame_index = frames_per_step
-            action = jnp.zeros(2, dtype=jnp.float32)
+            controls = DriftKeyboard() if drift else None
+            action = jnp.zeros(3 if drift else 2, dtype=jnp.float32)
             previous_total = total = 0.0
             done = False
             status = "Running"
@@ -65,7 +86,7 @@ def drive_robotaxi(map_id, seed):
                     view_obs,
                     action,
                     visible_trail,
-                    label="Keyboard",
+                    label="Keyboard / Tire dynamics" if drift else "Keyboard",
                     map_id=map_id,
                     seed=seed,
                     outcome=status if at_tick else "Running",
@@ -90,17 +111,19 @@ def drive_robotaxi(map_id, seed):
                     continue
                 if done:
                     continue
-                keys = pygame.key.get_pressed()
-                acceleration = int(keys[pygame.K_w] or keys[pygame.K_UP]) - int(
-                    keys[pygame.K_s] or keys[pygame.K_DOWN]
-                )
-                if keys[pygame.K_SPACE]:
-                    # Applying the opposite pedal stops at zero. A held brake stays at zero.
-                    acceleration = -np.sign(float(state.speed))
-                steering = int(keys[pygame.K_a] or keys[pygame.K_LEFT]) - int(
-                    keys[pygame.K_d] or keys[pygame.K_RIGHT]
-                )
-                action = jnp.array([acceleration, steering], dtype=jnp.float32)
+                drive, steer, brake, handbrake = read_driving_keys(events, capture_taps=drift)
+                if drift:
+                    command = controls.update(
+                        params.step_size,
+                        float(state.speed),
+                        drive=drive,
+                        steer=steer,
+                        brake=brake,
+                        handbrake=handbrake,
+                    )
+                else:
+                    command = (-np.sign(float(state.speed)) if brake else drive, steer)
+                action = jnp.asarray(command, dtype=jnp.float32)
                 step_key = jax.random.fold_in(dynamics_key, state.time)
                 previous_state, previous_obs, previous_total = state, obs, total
                 obs, state, reward, done, info = RoboTaxiEnv.step(step_key, state, action, params)
@@ -121,10 +144,11 @@ def drive_robotaxi(map_id, seed):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robotaxi", action="store_true", help="Drive the assignment vehicle")
+    parser.add_argument("--drift", action="store_true", help="Drive with tire slip and rear handbrake")
     parser.add_argument("--map", type=int, choices=(0, 1, 2), default=0, dest="map_id")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    if args.robotaxi:
-        drive_robotaxi(args.map_id, args.seed)
+    if args.robotaxi or args.drift:
+        drive_robotaxi(args.map_id, args.seed, drift=args.drift)
     else:
         run_course_example()
