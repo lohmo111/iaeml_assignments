@@ -50,8 +50,9 @@
 
 ## Посмотреть поездки
 
+Из корня репозитория выполните
+
 ~~~powershell
-cd D:\aeml-drift-time
 .\.venv\Scripts\python.exe src\main.py --ppo-drift-time --all-maps --seed 88300
 ~~~
 
