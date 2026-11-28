@@ -14,6 +14,7 @@ from drift_street import (
     MAP_IDS,
     TURN_CURVATURE,
     prepare_route,
+    route_coordinates,
     street_policy_observation,
 )
 from env.robotaxi import (
@@ -28,6 +29,9 @@ from env.tire_dynamics import rear_slip_angle
 
 OBSERVATION_SIZE = 33
 PARAMS = TireTaxiParams(step_size=1 / HZ, max_steps_in_episode=HORIZON)
+DRIFT_REWARD_PER_SECOND = 18.0
+MIN_SLIDE_TICKS = 3
+MIN_SLIDE_ADVANCE_M = 0.13
 
 
 class CityState(NamedTuple):
@@ -39,6 +43,14 @@ class CityState(NamedTuple):
     recovered: jax.Array
     brake_window: jax.Array
     brake_slide: jax.Array
+
+
+class DurationCityState(NamedTuple):
+    taxi: TireTaxiState
+    map_id: jax.Array
+    route_s: jax.Array
+    furthest_s: jax.Array
+    slide_ticks: jax.Array
 
 
 @lru_cache(maxsize=1)
@@ -206,5 +218,74 @@ def step(state, action):
         "corner": corner,
         "drift": slip,
         "recovered": recovered,
+    }
+    return following, obs, reward, done, flags
+
+
+def duration_reset(key, map_id=None, full_start=False):
+    """Start the same city trip, with zero drift credit and its initial route position."""
+    original, obs = reset(key, map_id=map_id, full_start=full_start)
+    _, _, guides, _ = prepare()
+    guide = jax.tree.map(lambda a: a[original.map_id], guides)
+    s, _, _ = route_coordinates(original.taxi.agent_pos, guide)
+    return DurationCityState(original.taxi, original.map_id, s, s, jnp.int32(0)), obs
+
+
+def duration_credit(previous_ticks, eligible, step_seconds):
+    """Confirm a slide on tick three, credit the first three ticks, then pay per tick."""
+    ticks = jnp.where(eligible, previous_ticks + 1, 0)
+    credited_ticks = jnp.where(
+        ticks == MIN_SLIDE_TICKS, MIN_SLIDE_TICKS, ticks > MIN_SLIDE_TICKS
+    )
+    return ticks, credited_ticks * step_seconds
+
+
+def duration_step(state, action):
+    """Reward time spent sliding while making new progress toward the destination."""
+    params, _, guides, _ = prepare()
+    guide = jax.tree.map(lambda a: a[state.map_id], guides)
+    native, after, base, done, info = RoboTaxiEnv.step(
+        jax.random.PRNGKey(0), state.taxi, action, params
+    )
+    obs, curvature = street_policy_observation(
+        after, guide, native, width=OBSERVATION_SIZE
+    )
+    s, _, _ = route_coordinates(after.agent_pos, guide)
+    direction = jnp.sign(curvature)
+    rear = -direction * rear_slip_angle(
+        after.speed, after.lateral_speed, after.yaw_rate, params
+    )
+    body = -direction * jnp.arctan2(after.lateral_speed, jnp.maximum(after.speed, 0.05))
+    corner = jnp.abs(curvature) >= TURN_CURVATURE
+    sliding = (
+        corner
+        & (rear >= jnp.deg2rad(18.0))
+        & (rear < jnp.deg2rad(65.0))
+        & (body >= jnp.deg2rad(6.0))
+        & (direction * after.yaw_rate > 0.18)
+        & (jnp.hypot(after.speed, after.lateral_speed) >= 3.0)
+        & (s - state.route_s > MIN_SLIDE_ADVANCE_M)
+        & ~info["collision"]
+    )
+    # A spin or a second visit to the same bend cannot earn more time.
+    new_ground = s - state.furthest_s > MIN_SLIDE_ADVANCE_M
+    ticks, seconds = duration_credit(
+        state.slide_ticks, sliding & new_ground, params.step_size
+    )
+    reward = base + DRIFT_REWARD_PER_SECOND * seconds
+    reward += 0.20 * (after.route_potential - state.taxi.route_potential)
+    reward += 40.0 * info["success"] - 33.0 * info["collision"]
+    reward -= 0.18 * jnp.clip(1.0 - info["clearance"], 0.0, 1.5) ** 2
+    following = DurationCityState(
+        after, state.map_id, s, jnp.maximum(state.furthest_s, s), ticks
+    )
+    flags = {
+        "success": info["success"],
+        "collision": info["collision"],
+        "off_course": info["collision"],
+        "truncated": info["truncated"],
+        "corner": corner,
+        "drift": sliding,
+        "credited_time_s": seconds,
     }
     return following, obs, reward, done, flags
