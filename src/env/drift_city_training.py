@@ -25,11 +25,12 @@ from env.robotaxi import (
     TireTaxiState,
     _route_cue,
 )
-from env.tire_dynamics import rear_slip_angle
+from env.tire_dynamics import body_slip_angle, rear_slip_angle
 
 OBSERVATION_SIZE = 33
 PARAMS = TireTaxiParams(step_size=1 / HZ, max_steps_in_episode=HORIZON)
 DRIFT_REWARD_PER_SECOND = 18.0
+ANGLE_REWARD_PER_SECOND = 36.0
 MIN_SLIDE_TICKS = 3
 MIN_SLIDE_ADVANCE_M = 0.13
 
@@ -51,6 +52,11 @@ class DurationCityState(NamedTuple):
     route_s: jax.Array
     furthest_s: jax.Array
     slide_ticks: jax.Array
+
+
+class AngleCityState(NamedTuple):
+    city: DurationCityState
+    pending_angle_weight: jax.Array
 
 
 @lru_cache(maxsize=1)
@@ -242,6 +248,11 @@ def duration_credit(previous_ticks, eligible, step_seconds):
 
 def duration_step(state, action):
     """Reward time spent sliding while making new progress toward the destination."""
+    return _advance_drift(state, action, forward_only=False)
+
+
+def _advance_drift(state, action, *, forward_only):
+    """Advance the shared city dynamics, progress counter and duration reward."""
     params, _, guides, _ = prepare()
     guide = jax.tree.map(lambda a: a[state.map_id], guides)
     native, after, base, done, info = RoboTaxiEnv.step(
@@ -255,7 +266,8 @@ def duration_step(state, action):
     rear = -direction * rear_slip_angle(
         after.speed, after.lateral_speed, after.yaw_rate, params
     )
-    body = -direction * jnp.arctan2(after.lateral_speed, jnp.maximum(after.speed, 0.05))
+    longitudinal = after.speed if forward_only else jnp.maximum(after.speed, 0.05)
+    body = -direction * body_slip_angle(longitudinal, after.lateral_speed)
     corner = jnp.abs(curvature) >= TURN_CURVATURE
     sliding = (
         corner
@@ -267,6 +279,8 @@ def duration_step(state, action):
         & (s - state.route_s > MIN_SLIDE_ADVANCE_M)
         & ~info["collision"]
     )
+    if forward_only:
+        sliding &= after.speed > 0
     # A spin or a second visit to the same bend cannot earn more time.
     new_ground = s - state.furthest_s > MIN_SLIDE_ADVANCE_M
     ticks, seconds = duration_credit(
@@ -288,4 +302,47 @@ def duration_step(state, action):
         "drift": sliding,
         "credited_time_s": seconds,
     }
+    if forward_only:
+        flags["outward_body_angle_rad"] = body
     return following, obs, reward, done, flags
+
+
+def angle_reset(key, map_id=None, full_start=False):
+    """Start an angle-reward trip with no unconfirmed sideslip samples."""
+    city, obs = duration_reset(key, map_id=map_id, full_start=full_start)
+    return AngleCityState(city, jnp.float32(0)), obs
+
+
+def angle_weight(outward_angle_rad):
+    """Gain up to 45 degrees, hold through 55, taper to zero at 65 degrees."""
+    degrees = jnp.rad2deg(outward_angle_rad)
+    gain = jnp.clip((degrees - 10.0) / 35.0, 0.0, 1.0)
+    taper = jnp.clip((65.0 - degrees) / 10.0, 0.0, 1.0)
+    return gain * taper
+
+
+def angle_credit(ticks, pending_weight, current_weight, step_seconds):
+    """Release the actual weights of the first three samples once a slide is confirmed."""
+    earned = jnp.where(
+        ticks == MIN_SLIDE_TICKS,
+        pending_weight + current_weight,
+        jnp.where(ticks > MIN_SLIDE_TICKS, current_weight, 0.0),
+    )
+    pending = jnp.where(
+        (ticks > 0) & (ticks < MIN_SLIDE_TICKS), pending_weight + current_weight, 0.0
+    )
+    return pending, earned * step_seconds
+
+
+def angle_step(state, action):
+    """Add an angle-dependent rate to the sustained-drift city reward."""
+    city, obs, reward, done, flags = _advance_drift(
+        state.city, action, forward_only=True
+    )
+    weight = angle_weight(flags["outward_body_angle_rad"])
+    pending, weighted_seconds = angle_credit(
+        city.slide_ticks, state.pending_angle_weight, weight, PARAMS.step_size
+    )
+    bonus = ANGLE_REWARD_PER_SECOND * weighted_seconds
+    flags["angle_bonus"] = bonus
+    return AngleCityState(city, pending), obs, reward + bonus, done, flags

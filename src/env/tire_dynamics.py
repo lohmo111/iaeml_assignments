@@ -32,6 +32,11 @@ class TireMotion(NamedTuple):
     yaw_rate: jax.Array
 
 
+def body_slip_angle(speed, lateral_speed):
+    """Signed angle from the nose to the centre-of-mass ground velocity, in radians."""
+    return jnp.arctan2(lateral_speed, speed)
+
+
 def rear_slip_angle(speed, lateral_speed, yaw_rate, params):
     """Signed rear contact velocity angle relative to its rolling line, in radians."""
     cross_speed = lateral_speed - params.rear_axle_offset * yaw_rate

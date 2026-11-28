@@ -153,9 +153,9 @@ def make_episode(params):
     return run
 
 
-def collect_rows(models, first_seed, count):
+def iter_city_episodes(models, first_seed, count, episode_factory):
+    """Evaluate frozen actors on the same full native starts at each map."""
     seeds = np.arange(first_seed, first_seed + count, dtype=np.uint32)
-    rows = []
     batch = None
     for map_id in MAP_IDS:
         params, initial = RoboTaxiEnv.init_params(
@@ -167,7 +167,7 @@ def collect_rows(models, first_seed, count):
         )
         if batch is None:
             batch = jax.jit(
-                jax.vmap(make_episode(params), in_axes=(None, None, None, None, 0))
+                jax.vmap(episode_factory(params), in_axes=(None, None, None, None, 0))
             )
         route = prepare_route(initial.path_array, initial.path_arclength)
         for name, weights in models.items():
@@ -178,28 +178,34 @@ def collect_rows(models, first_seed, count):
                     raise RuntimeError(
                         f"invalid end state on map {map_id}, seed {seed}"
                     )
-                rows.append(
-                    {
-                        "policy": name,
-                        "map_id": map_id,
-                        "seed": int(seed),
-                        **episode._asdict(),
-                        "trip_s": episode.steps / HZ,
-                        "drift_s": episode.drift_ticks / HZ,
-                        "strict_drift_s": episode.strict_ticks / HZ,
-                        "longest_drift_s": episode.longest_ticks / HZ,
-                        "drift_fraction": episode.drift_ticks / episode.steps,
-                        "trip_speed_m_s": episode.path_m * HZ / episode.steps,
-                        "handbrake_fraction": episode.handbrake_steps / episode.steps,
-                        "turn_handbrake_fraction": episode.handbrake_turn_steps
-                        / episode.turn_steps
-                        if episode.turn_steps
-                        else None,
-                        "scored_drift_s": episode.drift_ticks / HZ
-                        if episode.success
-                        else 0.0,
-                    }
-                )
+                yield name, map_id, int(seed), episode
+
+
+def collect_rows(models, first_seed, count):
+    rows = []
+    for name, map_id, seed, episode in iter_city_episodes(
+        models, first_seed, count, make_episode
+    ):
+        rows.append(
+            {
+                "policy": name,
+                "map_id": map_id,
+                "seed": seed,
+                **episode._asdict(),
+                "trip_s": episode.steps / HZ,
+                "drift_s": episode.drift_ticks / HZ,
+                "strict_drift_s": episode.strict_ticks / HZ,
+                "longest_drift_s": episode.longest_ticks / HZ,
+                "drift_fraction": episode.drift_ticks / episode.steps,
+                "trip_speed_m_s": episode.path_m * HZ / episode.steps,
+                "handbrake_fraction": episode.handbrake_steps / episode.steps,
+                "turn_handbrake_fraction": episode.handbrake_turn_steps
+                / episode.turn_steps
+                if episode.turn_steps
+                else None,
+                "scored_drift_s": episode.drift_ticks / HZ if episode.success else 0.0,
+            }
+        )
     return rows
 
 
@@ -253,40 +259,47 @@ def summarize(rows):
     return result
 
 
-def paired_analysis(rows):
-    """Keep both policies on the same start when measuring changes and uncertainty."""
+def paired_starts(rows, baseline_name, trained_name):
+    """Group complete matched starts by map and across the fixed map panel."""
     policies = {
         name: {(r["map_id"], r["seed"]): r for r in rows if r["policy"] == name}
-        for name in ("original", "sustained")
+        for name in (baseline_name, trained_name)
     }
-    original, sustained = policies["original"], policies["sustained"]
+    original, sustained = policies[baseline_name], policies[trained_name]
     if set(original) != set(sustained) or len(rows) != 2 * len(original):
         raise ValueError(
             "expected exactly one result per policy on every matched start"
         )
-    result = []
     for map_id in (*MAP_IDS, "all"):
         keys = sorted(key for key in original if map_id == "all" or key[0] == map_id)
         if not keys:
             continue
-        pairs = [(original[key], sustained[key]) for key in keys]
+        yield map_id, [(original[key], sustained[key]) for key in keys]
+
+
+def paired_interval(pairs, field):
+    """Resample complete seed groups, retaining map weights and the underlying pairs."""
+    differences = {}
+    for a, b in pairs:
+        differences.setdefault(a["seed"], []).append(b[field] - a[field])
+    if len({len(values) for values in differences.values()}) != 1:
+        raise ValueError("expected a complete map panel for every seed")
+    seed_gains = np.array([np.mean(values) for values in differences.values()])
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    sample = rng.choice(
+        seed_gains, size=(BOOTSTRAP_REPEATS, len(seed_gains)), replace=True
+    )
+    low, high = np.percentile(sample.mean(axis=1), (2.5, 97.5))
+    return float(seed_gains.mean()), float(low), float(high)
+
+
+def paired_analysis(rows):
+    """Keep both policies on the same start when measuring changes and uncertainty."""
+    result = []
+    for map_id, pairs in paired_starts(rows, "original", "sustained"):
         joint = [(a, b) for a, b in pairs if a["success"] and b["success"]]
         gains = np.array([b["drift_ticks"] - a["drift_ticks"] for a, b in joint]) / HZ
-        # Group the three appearances of a seed. Resampling it preserves the policy
-        # pairs, the dependence across maps and the equal fixed map weights.
-        differences = {}
-        for a, b in pairs:
-            differences.setdefault(a["seed"], []).append(
-                b["scored_drift_s"] - a["scored_drift_s"]
-            )
-        if len({len(values) for values in differences.values()}) != 1:
-            raise ValueError("expected a complete map panel for every seed")
-        seed_gains = np.array([np.mean(values) for values in differences.values()])
-        rng = np.random.default_rng(BOOTSTRAP_SEED)
-        sample = rng.choice(
-            seed_gains, size=(BOOTSTRAP_REPEATS, len(seed_gains)), replace=True
-        )
-        low, high = np.percentile(sample.mean(axis=1), (2.5, 97.5))
+        gain, low, high = paired_interval(pairs, "scored_drift_s")
         result.append(
             {
                 "map_id": map_id,
@@ -301,7 +314,7 @@ def paired_analysis(rows):
                 "neither_finished": sum(
                     not a["success"] and not b["success"] for a, b in pairs
                 ),
-                "mean_scored_gain_s_all_starts": float(seed_gains.mean()),
+                "mean_scored_gain_s_all_starts": gain,
                 "scored_gain_s_95ci_low": float(low),
                 "scored_gain_s_95ci_high": float(high),
                 "mean_gain_s_both_finished": float(gains.mean())
