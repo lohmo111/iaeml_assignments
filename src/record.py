@@ -42,6 +42,7 @@ GOAL = "#8ce2a4"
 TAXI = PAINT
 COLLISION = "#ff9d91"
 VELOCITY = "#ffdc73"
+MAP_CROP = (24, 110, 820, 509)
 
 
 @lru_cache(maxsize=16)
@@ -127,32 +128,9 @@ def interpolate_motion(previous_state, next_state, previous_observation, next_ob
     return state, blend(previous_observation, next_observation)
 
 
-def render_frame(
-    params,
-    state,
-    observation,
-    action,
-    trail,
-    *,
-    label,
-    map_id,
-    seed,
-    outcome="Running",
-    episode_return=0.0,
-    control_hint=None,
-):
-    """Render the current physical state and the control used to reach it as an RGB image."""
-    image = Image.new("RGB", FRAME_SIZE, BACK)
+def draw_city_map(image, params, state, observation, trail):
+    """Draw this physical state at the standard street scale inside MAP_CROP."""
     draw = ImageDraw.Draw(image)
-    draw.text((34, 21), label, font=font(32, True), fill=TEXT)
-    draw.text(
-        (35, 69),
-        f"Robo-taxi    /    Map {map_id}    /    Reset seed {seed}",
-        font=font(17),
-        fill=MUTED,
-    )
-    draw.line((32, 102, 1088, 102), fill=GRID, width=1)
-
     width, height = np.asarray(state.bounds, dtype=float)
     scale = min(735 / width, 350 / height)
     x0 = 47 + (757 - width * scale) / 2
@@ -234,7 +212,6 @@ def render_frame(
     draw_taxi(image, xy(position), scale, heading, steering, params, reversing=speed < 0)
     if params.tire_dynamics:
         lateral = float(state.lateral_speed)
-        yaw_rate = float(state.yaw_rate)
         leftward = np.array([-direction[1], direction[0]])
         velocity = speed * direction + lateral * leftward
         # Draw 0.7 s of current velocity, shortening the arrow at a wall along its own line.
@@ -242,6 +219,46 @@ def render_frame(
         horizon = np.clip(np.min(edge / np.maximum(np.abs(velocity), 1e-7)), 0, 0.7)
         velocity_arrow(draw, xy(position), xy(position + horizon * velocity))
 
+
+def render_frame(
+    params,
+    state,
+    observation,
+    action,
+    trail,
+    *,
+    label,
+    map_id,
+    seed,
+    outcome="Running",
+    episode_return=0.0,
+    control_hint=None,
+    drift_times=None,
+    state_value=None,
+):
+    """Render the physical state, controls and optional confirmed drift time in seconds."""
+    image = Image.new("RGB", FRAME_SIZE, BACK)
+    draw = ImageDraw.Draw(image)
+    draw.text((34, 21), label, font=font(32, True), fill=TEXT)
+    draw.text(
+        (35, 69),
+        f"Robo-taxi    /    Map {map_id}    /    Reset seed {seed}",
+        font=font(17),
+        fill=MUTED,
+    )
+    if drift_times is not None:
+        for x, title, seconds in zip((490, 682), ("Total drift time", "Current slide"), drift_times):
+            draw.text((x, 20), title, font=font(16), fill=MUTED)
+            draw.text((x, 43), f"{seconds:.1f} s", font=font(30, True), fill=VELOCITY)
+    if state_value is not None:
+        draw.text((866, 20), "V(s)  /  Future return", font=font(16), fill=MUTED)
+        draw.text((866, 43), f"{float(state_value):+.1f}", font=font(30, True), fill=TEXT)
+    draw.line((32, 102, 1088, 102), fill=GRID, width=1)
+    draw_city_map(image, params, state, observation, trail)
+    goal, position = np.asarray(state.goal_pos), np.asarray(state.agent_pos)
+    steering, speed = float(state.steering), float(state.speed)
+    if params.tire_dynamics:
+        lateral, yaw_rate = float(state.lateral_speed), float(state.yaw_rate)
     draw.line((826, 124, 826, 494), fill=GRID, width=1)
     left_panel, right_panel = 852, 1088
     status_color = {"Goal reached": GOAL, "Collision": COLLISION, "Time limit": MOVING}.get(

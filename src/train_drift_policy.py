@@ -33,11 +33,13 @@ DEFAULTS = Config(
 )
 VALIDATION_SEEDS = tuple(range(31000, 31008))
 CITY_VALIDATION_SEEDS = tuple(range(32000, 32008))
+DURATION_VALIDATION_SEEDS = tuple(range(44100, 44132))
 
 
-def training_step(key, state, action, env):
+def training_step(key, state, action, functions):
     del key
-    state, obs, reward, done, info = env.step(state, action)
+    _, step = functions
+    state, obs, reward, done, info = step(state, action)
     return (
         obs,
         state,
@@ -51,9 +53,10 @@ def training_step(key, state, action, env):
     )
 
 
-def training_reset(key, env, template):
+def training_reset(key, functions, template):
     del template
-    state, observation = env.reset(key)
+    reset, _ = functions
+    state, observation = reset(key)
     return observation, state
 
 
@@ -158,6 +161,187 @@ def make_validation(env=drift_course, street=False, seeds=None):
     return compare
 
 
+def confirmed_drift_ticks(drift):
+    """Count every tick belonging to a period of at least three consecutive ticks."""
+    triples = drift[:, :-2] & drift[:, 1:-1] & drift[:, 2:]
+    confirmed = np.zeros_like(drift)
+    for offset in range(3):
+        confirmed[:, offset : offset + triples.shape[1]] |= triples
+    return confirmed.sum(axis=1)
+
+
+def duration_rank(report):
+    """Prioritise arrival on all three maps before comparing drift duration."""
+    return (
+        report["worst_map_arrivals"],
+        report["arrivals"],
+        report["mean_drift_s_on_arrivals"],
+    )
+
+
+def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS):
+    cases = [(map_id, seed) for map_id in (0, 1, 2) for seed in seeds]
+    maps, seed_values = map(np.asarray, zip(*cases))
+
+    def episode(weights, map_id, seed):
+        key = jax.random.fold_in(jax.random.PRNGKey(seed), map_id)
+        state, obs = env.duration_reset(
+            jax.random.split(key, 3)[0], map_id=map_id, full_start=True
+        )
+
+        def drive(carry, _):
+            state, obs, live = carry
+            action = drift_ppo.policy_action(weights, obs)
+            following, next_obs, reward, done, info = env.duration_step(state, action)
+            sample = (
+                live,
+                live & info["success"],
+                live & info["drift"],
+                jnp.where(live, reward, 0),
+                obs,
+            )
+            return (following, next_obs, live & ~done), sample
+
+        _, samples = jax.lax.scan(
+            drive, (state, obs, jnp.bool_(True)), length=env.HORIZON
+        )
+        return samples
+
+    batch = jax.jit(jax.vmap(episode, in_axes=(None, 0, 0)))
+
+    def compare(weights):
+        active, goals, drift, reward, _ = jax.device_get(
+            batch(weights, maps, seed_values)
+        )
+        success = goals.any(axis=1)
+        seconds = confirmed_drift_ticks(drift) / env.HZ
+        arrivals = int(success.sum())
+        count_per_map = [int(success[maps == map_id].sum()) for map_id in (0, 1, 2)]
+        report = {
+            "worst_map_arrivals": min(count_per_map),
+            "arrivals": arrivals,
+            "mean_drift_s_on_arrivals": float(seconds[success].mean())
+            if arrivals
+            else 0.0,
+            "mean_trip_s": float(active.sum(axis=1).mean() / env.HZ),
+            "mean_return": float(reward.sum(axis=1).mean()),
+        }
+        for map_id, count in enumerate(count_per_map):
+            arrived = success & (maps == map_id)
+            report[f"map{map_id}_arrivals"] = count
+            report[f"map{map_id}_drift_s_on_arrivals"] = (
+                float(seconds[arrived].mean()) if count else 0.0
+            )
+        return report
+
+    def critic_check(before, after, gamma):
+        active, goals, _, rewards, observations = jax.device_get(
+            batch(after, maps, seed_values)
+        )
+        # Complete, successful trips have no timeout bootstrap and a known terminal return.
+        active = active & goals.any(axis=1, keepdims=True)
+        returns = np.zeros_like(rewards, dtype=np.float64)
+        remaining = np.zeros(len(active), dtype=np.float64)
+        for tick in reversed(range(rewards.shape[1])):
+            remaining = rewards[:, tick] + gamma * remaining
+            returns[:, tick] = remaining
+        observed = returns[active]
+        if not len(observed):
+            return {"valid_steps": 0}
+        data = {
+            "valid_steps": len(observed),
+            "successful_trips": int(goals.any(axis=1).sum()),
+            "rollout_policy": "selected deterministic actor, fixed development starts, complete successful trips",
+            "target": "realised discounted new reward from this state up to goal, including the terminal reward",
+            "gamma": gamma,
+            "mean_discounted_return": float(observed.mean()),
+        }
+        for name, weights in (("before", before), ("after", after)):
+            predictions = np.asarray(ppo.critic(weights, observations[active]))
+            errors = predictions - observed
+            data[name] = {
+                "mean_prediction": float(predictions.mean()),
+                "rmse": float(np.sqrt(np.mean(errors**2))),
+                "explained_variance": float(
+                    1.0 - errors.var() / max(observed.var(), 1e-12)
+                ),
+            }
+        return data
+
+    return compare, critic_check
+
+
+def select_duration_runs(output, runs, initial_checkpoint):
+    """Compare a chain of duration runs on their fixed, common development panel."""
+    from env import drift_city_training as env
+
+    initial, initial_meta = ppo.load_checkpoint(initial_checkpoint)
+    initial_hash = hashlib.sha256(initial_checkpoint.read_bytes()).hexdigest()
+    parent_hash = initial_hash
+    best_rank, chosen = None, None
+    phases = []
+    for run in runs:
+        if run.resolve() == output.resolve():
+            raise ValueError("Use separate output and phase directories")
+        meta = json.loads((run / "training_run.json").read_text(encoding="utf-8"))
+        if (
+            meta["domain"] != "street-duration"
+            or tuple(meta["validation_seeds"]) != DURATION_VALIDATION_SEEDS
+        ):
+            raise ValueError(
+                "The phases must use the same duration objective and development starts"
+            )
+        path = run / "ppo_drift.npz"
+        file_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        if (
+            meta["warm_start_sha256"] != parent_hash
+            or file_hash != meta["selected_sha256"]
+        ):
+            raise ValueError(f"Checkpoint ancestry or checksum mismatch in {run}")
+        parent_hash = file_hash
+        phase = {
+            "phase": run.name,
+            "update": meta["selected_update"],
+            "selected_environment_steps": meta["selected_environment_steps"],
+            "transitions_collected": meta["transitions_collected"],
+            "validation": meta["selected_validation"],
+            "sha256": file_hash,
+        }
+        phases.append(phase)
+        rank = duration_rank(phase["validation"])
+        if best_rank is None or rank >= best_rank:
+            best_rank, chosen, winner = rank, path, phase
+
+    if chosen is None:
+        raise ValueError("Provide at least one duration training phase")
+    env.prepare()
+    _, critic_check = make_duration_validation(env)
+    final_weights, checkpoint = ppo.load_checkpoint(chosen)
+    prior_steps = initial_meta["environment_steps"]
+    summary = {
+        "checkpoint_rule": checkpoint["checkpoint_rule"],
+        "development_seeds": DURATION_VALIDATION_SEEDS,
+        "phases": phases,
+        "initial_sha256": initial_hash,
+        "selected": winner,
+        "transitions_collected": sum(p["transitions_collected"] for p in phases),
+        "initial_environment_steps": prior_steps,
+        "additional_steps_in_selected_lineage": checkpoint["environment_steps"]
+        - prior_steps,
+        "critic_diagnostic": critic_check(
+            initial, final_weights, checkpoint["config"]["gamma"]
+        ),
+    }
+    output.mkdir(parents=True, exist_ok=True)
+    temporary = output / "ppo_drift.npz.tmp"
+    shutil.copyfile(chosen, temporary)
+    temporary.replace(output / "ppo_drift.npz")
+    (output / "selection.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    return summary
+
+
 def select_street_checkpoint(output):
     """Use a wider development panel for the candidate chosen for publication."""
     from env import drift_city_training as env
@@ -228,13 +412,17 @@ def write_row(stream, writer, row):
 def train_policy(
     config, output, save_every, warm_start=None, select_after=0, domain="course"
 ):
-    street = domain == "street"
+    duration = domain == "street-duration"
+    street = duration or domain == "street"
     if street:
         from env import drift_city_training as env
 
         env.prepare()
     else:
         env = drift_course
+    reset, step = (
+        (env.duration_reset, env.duration_step) if duration else (env.reset, env.step)
+    )
     config = replace(config, horizon=env.HORIZON)
     if (
         min(
@@ -264,9 +452,7 @@ def train_policy(
     init_key, reset_key, rollout_key = jax.random.split(
         jax.random.PRNGKey(config.seed), 3
     )
-    states, obs = jax.jit(jax.vmap(env.reset))(
-        jax.random.split(reset_key, config.num_envs)
-    )
+    states, obs = jax.jit(jax.vmap(reset))(jax.random.split(reset_key, config.num_envs))
     if warm_start:
         weights, earlier = ppo.load_checkpoint(warm_start)
         if weights["actor_0_weight"].shape[1] != config.hidden_size or weights[
@@ -299,7 +485,7 @@ def train_policy(
     placeholders = jnp.arange(config.num_envs)
     update = make_update(
         config,
-        env,
+        (reset, step),
         optimizer,
         step=training_step,
         reset=training_reset,
@@ -310,9 +496,14 @@ def train_policy(
         flush=True,
     )
     compiled = update.lower(runner, placeholders).compile()
-    validate = make_validation(env, street=street)
+    if duration:
+        validate, critic_check = make_duration_validation(env)
+        validation_seeds = DURATION_VALIDATION_SEEDS
+    else:
+        validate = make_validation(env, street=street)
+        validation_seeds = CITY_VALIDATION_SEEDS if street else VALIDATION_SEEDS
     ready = perf_counter()
-    best = None
+    best, best_rank = None, None
     train_writer = validation_writer = None
     base = {
         "algorithm": "PPO-Clip on tanh Gaussian latent actions; rectified rear-brake actuator",
@@ -320,7 +511,7 @@ def train_policy(
         "action_size": 3,
         "observation_size": int(obs.shape[-1]),
         "domain": domain,
-        "validation_seeds": CITY_VALIDATION_SEEDS if street else VALIDATION_SEEDS,
+        "validation_seeds": validation_seeds,
         "select_after_update": select_after,
         "warm_start_sha256": hashlib.sha256(warm_start.read_bytes()).hexdigest()
         if warm_start
@@ -334,7 +525,12 @@ def train_policy(
         "course_source_sha256": hashlib.sha256(
             Path(env.__file__).read_bytes()
         ).hexdigest(),
-        "checkpoint_rule": "Highest score on fixed development seeds at eligible periodic snapshots, latest tie.",
+        "checkpoint_rule": (
+            "On 32 full starts per map, maximise the worst per-map arrivals, total arrivals, then the "
+            "mean physical drift seconds on successful trips, in that order. Latest eligible snapshot wins ties."
+            if duration
+            else "Highest score on fixed development seeds at eligible periodic snapshots, latest tie."
+        ),
     }
     with (
         (output / "training.csv").open("w", encoding="utf-8", newline="") as log,
@@ -342,6 +538,15 @@ def train_policy(
             "w", encoding="utf-8", newline=""
         ) as validation_log,
     ):
+        if duration:
+            initial_validation = validate(weights)
+            validation_writer = write_row(
+                validation_log, validation_writer, dict(update=0, **initial_validation)
+            )
+            print(
+                f"Initial policy on development starts: {initial_validation}",
+                flush=True,
+            )
         for i in range(1, config.updates + 1):
             runner, numbers = compiled(runner, placeholders)
             numbers = {
@@ -365,11 +570,17 @@ def train_policy(
             )
             file = checkpoints / f"update_{i:04d}.npz"
             ppo.save_checkpoint(file, runner.weights, metadata)
-            if i >= select_after and (
-                best is None or report["score"] >= best["validation"]["score"]
-            ):
-                best = metadata
+            rank = duration_rank(report) if duration else (report["score"],)
+            if i >= select_after and (best_rank is None or rank >= best_rank):
+                best, best_rank = metadata, rank
                 shutil.copyfile(file, output / "ppo_drift.npz")
+            if duration:
+                print(
+                    f"{i:4d}/{config.updates} | {report['arrivals']}/{3 * len(validation_seeds)} goals "
+                    f"| {report['mean_drift_s_on_arrivals']:.3f} s of confirmed drift per arrival",
+                    flush=True,
+                )
+                continue
             if street:
                 print(
                     f"{i:4d}/{config.updates} city steps {i * transitions:,} | "
@@ -391,6 +602,10 @@ def train_policy(
                 flush=True,
             )
     selected = output / "ppo_drift.npz"
+    if duration:
+        chosen, _ = ppo.load_checkpoint(selected)
+        base["initial_validation"] = initial_validation
+        base["critic_diagnostic"] = critic_check(weights, chosen, config.gamma)
     summary = dict(
         **base,
         transitions_collected=transitions * config.updates,
@@ -411,11 +626,21 @@ def train_policy(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("runs/drift-ppo"))
-    parser.add_argument("--domain", choices=("course", "street"), default="course")
     parser.add_argument(
+        "--domain", choices=("course", "street", "street-duration"), default="course"
+    )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--select-city-checkpoint",
         action="store_true",
         help="Rescore completed city checkpoints on 32 development seeds per map",
+    )
+    selection.add_argument(
+        "--select-duration-runs",
+        nargs="+",
+        type=Path,
+        metavar="PHASE",
+        help="Choose among successive duration runs in training order; --warm-start supplies the original weights",
     )
     parser.add_argument("--save-every", type=int, default=24)
     parser.add_argument("--select-after", type=int, default=0)
@@ -439,6 +664,15 @@ def main():
     output = args.pop("output")
     if args.pop("select_city_checkpoint"):
         select_street_checkpoint(output)
+        return
+    phases = args.pop("select_duration_runs")
+    if phases:
+        if not args["warm_start"]:
+            parser.error(
+                "--select-duration-runs requires the original --warm-start checkpoint"
+            )
+        report = select_duration_runs(output, phases, args["warm_start"])
+        print(json.dumps(report["selected"], indent=2))
         return
     every = args.pop("save_every")
     select_after = args.pop("select_after")

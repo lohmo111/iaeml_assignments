@@ -1,0 +1,28 @@
+{
+  "map_ids": [
+    0,
+    1,
+    2
+  ],
+  "seed_start": 78000,
+  "seeds_per_map": 64,
+  "predeclared_test_seed_start": 78000,
+  "predeclared_seeds_per_map": 64,
+  "checkpoint_sha256": {
+    "original": "9c54517ca70a19ec03fbf61427b078653e7d6a59e2724997d938929a6f76c12f",
+    "sustained": "f51a94a097ff355e63f7a0e4f46ff696c37d2ffb4b629c7c5cb23af4a7b04f46"
+  },
+  "jax_version": "0.6.2",
+  "device_platform": "cpu",
+  "handbrake_use": "Applied pressure above 20%, as a share of all executed steps or of steps with |curvature|>=0.05/m before the action. This metric does not enter either duration score.",
+  "control_hz": 10,
+  "max_ticks": 360,
+  "starts": "Native full reset; paired map, folded seed, obstacle motion and initial pose.",
+  "policy": "Deterministic three-action actor with 33 inputs; shared powered tire dynamics.",
+  "measurement": "After each step, project onto the smoothed city centreline. Require |curvature|>=0.05/m, outward rear slip >=18 and <65 degrees, outward body slip >=6 degrees, yaw rate into the turn >0.18 rad/s, ground speed >=3 m/s and route advance >0.13 m.",
+  "duration": "Count all ticks of every uninterrupted qualifying run of at least 3 ticks, through the first terminal tick. A collision tick cannot qualify; a successful terminal tick can. Strict mode independently requires rear >=25 and body >=10 degrees.",
+  "scoring": "Primary: average physical drift seconds with zero credit for a failed trip. Also report unadjusted seconds for each episode, successful-trip means and changes on mutual finishes.",
+  "uncertainty": "Percentile 95% interval for paired primary mean change. Resample seed IDs with replacement, retaining original/sustained pairs and the same three fixed maps.",
+  "bootstrap_repeats": 10000,
+  "bootstrap_seed": 793
+}

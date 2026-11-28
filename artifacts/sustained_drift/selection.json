@@ -1,0 +1,121 @@
+{
+  "checkpoint_rule": "On 32 full starts per map, maximise the worst per-map arrivals, total arrivals, then the mean physical drift seconds on successful trips, in that order. Latest eligible snapshot wins ties.",
+  "development_seeds": [
+    44100,
+    44101,
+    44102,
+    44103,
+    44104,
+    44105,
+    44106,
+    44107,
+    44108,
+    44109,
+    44110,
+    44111,
+    44112,
+    44113,
+    44114,
+    44115,
+    44116,
+    44117,
+    44118,
+    44119,
+    44120,
+    44121,
+    44122,
+    44123,
+    44124,
+    44125,
+    44126,
+    44127,
+    44128,
+    44129,
+    44130,
+    44131
+  ],
+  "phases": [
+    {
+      "phase": "phase1",
+      "update": 512,
+      "selected_environment_steps": 11550720,
+      "transitions_collected": 3244032,
+      "validation": {
+        "worst_map_arrivals": 32,
+        "arrivals": 96,
+        "mean_drift_s_on_arrivals": 4.505208333333333,
+        "mean_trip_s": 10.594791666666667,
+        "mean_return": 186.32606506347656,
+        "map0_arrivals": 32,
+        "map0_drift_s_on_arrivals": 3.9437499999999996,
+        "map1_arrivals": 32,
+        "map1_drift_s_on_arrivals": 5.46875,
+        "map2_arrivals": 32,
+        "map2_drift_s_on_arrivals": 4.1031249999999995
+      },
+      "sha256": "240db5881580e929f9c2c05db437801293e1b686cc81d8c433973127657212a2"
+    },
+    {
+      "phase": "phase2",
+      "update": 336,
+      "selected_environment_steps": 13615104,
+      "transitions_collected": 2064384,
+      "validation": {
+        "worst_map_arrivals": 32,
+        "arrivals": 96,
+        "mean_drift_s_on_arrivals": 4.784375000000001,
+        "mean_trip_s": 10.817708333333332,
+        "mean_return": 191.26499938964844,
+        "map0_arrivals": 32,
+        "map0_drift_s_on_arrivals": 4.234375,
+        "map1_arrivals": 32,
+        "map1_drift_s_on_arrivals": 5.921875,
+        "map2_arrivals": 32,
+        "map2_drift_s_on_arrivals": 4.196875
+      },
+      "sha256": "f51a94a097ff355e63f7a0e4f46ff696c37d2ffb4b629c7c5cb23af4a7b04f46"
+    }
+  ],
+  "initial_sha256": "9c54517ca70a19ec03fbf61427b078653e7d6a59e2724997d938929a6f76c12f",
+  "selected": {
+    "phase": "phase2",
+    "update": 336,
+    "selected_environment_steps": 13615104,
+    "transitions_collected": 2064384,
+    "validation": {
+      "worst_map_arrivals": 32,
+      "arrivals": 96,
+      "mean_drift_s_on_arrivals": 4.784375000000001,
+      "mean_trip_s": 10.817708333333332,
+      "mean_return": 191.26499938964844,
+      "map0_arrivals": 32,
+      "map0_drift_s_on_arrivals": 4.234375,
+      "map1_arrivals": 32,
+      "map1_drift_s_on_arrivals": 5.921875,
+      "map2_arrivals": 32,
+      "map2_drift_s_on_arrivals": 4.196875
+    },
+    "sha256": "f51a94a097ff355e63f7a0e4f46ff696c37d2ffb4b629c7c5cb23af4a7b04f46"
+  },
+  "transitions_collected": 5308416,
+  "initial_environment_steps": 8404992,
+  "additional_steps_in_selected_lineage": 5210112,
+  "critic_diagnostic": {
+    "valid_steps": 10385,
+    "successful_trips": 96,
+    "rollout_policy": "selected deterministic actor, fixed development starts, complete successful trips",
+    "target": "realised discounted new reward from this state up to goal, including the terminal reward",
+    "gamma": 0.99,
+    "mean_discounted_return": 88.11796909063261,
+    "before": {
+      "mean_prediction": 47.31510543823242,
+      "rmse": 41.940018948710765,
+      "explained_variance": 0.6833982536738075
+    },
+    "after": {
+      "mean_prediction": 86.91368103027344,
+      "rmse": 3.9888844496785953,
+      "explained_variance": 0.9513415526552688
+    }
+  }
+}

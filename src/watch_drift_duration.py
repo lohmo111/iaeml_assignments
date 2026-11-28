@@ -1,0 +1,343 @@
+"""Render both city PPO policies from the same reset on a shared simulation clock."""
+
+import argparse
+import math
+from functools import partial
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import NamedTuple
+
+import imageio_ffmpeg
+import jax
+import jax.numpy as jnp
+import numpy as np
+from PIL import Image, ImageDraw
+
+from algorithms.ppo import load_checkpoint
+from drift_street import (
+    CITY_CHECKPOINT,
+    HORIZON,
+    HZ,
+    MAP_IDS,
+    actor_step,
+    case_start,
+    prepare_route,
+    route_coordinates,
+)
+from env.robotaxi import RoboTaxiEnv, TireTaxiState
+from evaluate_drift_duration import (
+    DURATION_CHECKPOINT,
+    FIRST_TEST_SEED,
+    MIN_RUN_TICKS,
+    SEEDS_PER_MAP,
+    advance_clock,
+    duration_sample,
+)
+from record import (
+    BACK,
+    COLLISION,
+    GOAL,
+    GRID,
+    MAP_CROP,
+    MUTED,
+    TEXT,
+    VELOCITY,
+    draw_city_map,
+    font,
+    interpolate_motion,
+)
+
+FPS = HZ * 2
+FRAME_SIZE = (1560, 704)
+MAP_SIZE = (742, 372)
+OUTCOME_LABELS = {"goal": "Финиш", "collision": "Столкновение", "timeout": "Лимит времени"}
+
+
+class DriftClock(NamedTuple):
+    arc: jax.Array
+    run_ticks: jax.Array
+    total_ticks: jax.Array
+
+    @classmethod
+    def start(cls, state, route):
+        arc, _, _ = route_coordinates(state.agent_pos, route)
+        return cls(arc, jnp.int32(0), jnp.int32(0))
+
+    def advance(self, after, route, params, collision):
+        arc, qualifies, _ = duration_sample(after, route, params, self.arc, collision)
+        run, credit = advance_clock(self.run_ticks, qualifies)
+        return DriftClock(arc, run, self.total_ticks + credit)
+
+    def seconds(self):
+        run = int(self.run_ticks)
+        return int(self.total_ticks) / HZ, (run / HZ if run >= MIN_RUN_TICKS else 0.0)
+
+
+class FrameState(NamedTuple):
+    taxi: TireTaxiState
+    observation: np.ndarray
+    action: np.ndarray
+    clock: DriftClock
+
+
+class Trip(NamedTuple):
+    frames: list[FrameState]
+    outcome: str
+
+    def drift_intervals(self):
+        """Return confirmed intervals in physics ticks, including their first two steps."""
+        intervals = []
+        for tick, frame in enumerate(self.frames):
+            length = int(frame.clock.run_ticks)
+            if length == MIN_RUN_TICKS:
+                intervals.append((tick - length, tick))
+            elif length > MIN_RUN_TICKS:
+                intervals[-1] = (intervals[-1][0], tick)
+        return intervals
+
+
+def collect_trips(weights_pair, map_id, seed):
+    params, template = RoboTaxiEnv.init_params(
+        jax.random.PRNGKey(0),
+        map_id=map_id,
+        tire_dynamics=True,
+        fps=HZ,
+        max_steps=HORIZON,
+    )
+    route = prepare_route(template.path_array, template.path_arclength)
+    # Repeating one reset matches the evaluation's actor matrix shape for the selected clip.
+    seeds = jnp.full(SEEDS_PER_MAP, seed, dtype=jnp.uint32)
+    starting_states, starting_obs, keys = jax.vmap(
+        partial(case_start, template, params, map_id)
+    )(seeds)
+    starting_clocks = jax.vmap(DriftClock.start, in_axes=(0, None))(
+        starting_states, route
+    )
+
+    def take_step(weights, state, obs, key, clock):
+        following, native, _, done, info, action, _ = actor_step(
+            weights,
+            state,
+            route,
+            params,
+            jax.random.fold_in(key, state.time),
+            True,
+            obs,
+        )
+        clock = clock.advance(following, route, params, info["collision"])
+        return (
+            following,
+            native,
+            clock,
+            done,
+            info["success"],
+            info["collision"],
+            action,
+        )
+
+    step = jax.jit(jax.vmap(take_step, in_axes=(None, 0, 0, 0, 0)))
+
+    def first(*arrays):
+        return jax.device_get(jax.tree.map(lambda a: a[0], arrays))
+
+    taxi, obs, clock = first(starting_states, starting_obs, starting_clocks)
+    first_frame = FrameState(taxi, obs, np.zeros(3), clock)
+    trips = []
+    for weights in weights_pair:
+        states, observations, clocks = starting_states, starting_obs, starting_clocks
+        frames = [first_frame]
+        for _ in range(HORIZON):
+            states, observations, clocks, dones, goals, collisions, actions = step(
+                weights, states, observations, keys, clocks
+            )
+            taxi, obs, clock, done, goal, collision, action = first(
+                states, observations, clocks, dones, goals, collisions, actions
+            )
+            frames.append(FrameState(taxi, obs, action, clock))
+            if done:
+                outcome = "goal" if goal else "collision" if collision else "timeout"
+                trips.append(Trip(frames, outcome))
+                break
+        else:
+            raise RuntimeError("City episode exceeded the native time limit")
+    return params, trips
+
+
+def display_seconds(value):
+    return f"{value:.1f} с".replace(".", ",")
+
+
+class Comparison:
+    def __init__(self, params, trips, map_id, seed):
+        self.params = params
+        self.trips = trips
+        self.intervals = [trip.drift_intervals() for trip in trips]
+        self.map_id, self.seed = map_id, seed
+        self.end_tick = max(len(trip.frames) - 1 for trip in trips)
+        self.frame_count = self.end_tick * (FPS // HZ) + 1 + 2 * FPS
+
+    def panel(self, image, draw, index, shared_tick):
+        trip = self.trips[index]
+        last = len(trip.frames) - 1
+        tick = min(shared_tick, last)
+        i = int(tick)
+        frame = trip.frames[i]
+        previous = frame
+        if tick > i:
+            frame = trip.frames[i + 1]
+        taxi, obs = interpolate_motion(
+            previous.taxi, frame.taxi, previous.observation, frame.observation, tick - i
+        )
+        trail = [f.taxi.agent_pos for f in trip.frames[: i + 1]]
+        if tick > i:
+            trail.append(taxi.agent_pos)
+        scene = Image.new("RGB", MAP_CROP[2:], BACK)
+        draw_city_map(scene, self.params, taxi, obs, trail)
+
+        x = (24, 794)[index]
+        right = x + MAP_SIZE[0]
+        image.paste(
+            scene.crop(MAP_CROP).resize(MAP_SIZE, Image.Resampling.LANCZOS), (x, 142)
+        )
+        title = ("Прежняя PPO", "PPO с наградой за длительность заноса")[index]
+        draw.text((x, 97), title, font=font(25, True), fill=TEXT)
+        total, current = previous.clock.seconds()
+        if tick == last:
+            status = OUTCOME_LABELS[trip.outcome]
+            colour = GOAL if trip.outcome == "goal" else COLLISION
+        elif current:
+            status, colour = "В заносе", VELOCITY
+        else:
+            status, colour = "В движении", MUTED
+        draw.text((right, 105), status, font=font(17, True), fill=colour, anchor="ra")
+        metrics = (
+            (0, "Время в заносе", display_seconds(total), VELOCITY),
+            (212, "Текущая серия", display_seconds(current), TEXT),
+            (
+                409,
+                "Скорость",
+                f"{math.hypot(taxi.speed, taxi.lateral_speed):.1f} м/с".replace(
+                    ".", ","
+                ),
+                TEXT,
+            ),
+            (601, "Ручник", f"{float(frame.action[2]):.0%}", TEXT),
+        )
+        for offset, label, value, colour in metrics:
+            draw.text((x + offset, 518), label, fill=MUTED, font=font(17))
+            draw.text((x + offset, 544), value, fill=colour, font=font(31, True))
+
+        scale = (MAP_SIZE[0] - 1) / self.end_tick
+        draw.rectangle((x, 610, right - 1, 621), fill=GRID)
+        for start, end in self.intervals[index]:
+            if tick >= start + MIN_RUN_TICKS:
+                draw.rectangle(
+                    (x + start * scale, 610, x + min(tick, end) * scale, 621),
+                    fill=VELOCITY,
+                )
+        draw.line((x + tick * scale, 606, x + tick * scale, 625), fill=TEXT, width=2)
+        draw.text((x, 629), "0 с", font=font(15), fill=MUTED)
+        draw.text(
+            (right, 629),
+            display_seconds(self.end_tick / HZ),
+            font=font(15),
+            fill=MUTED,
+            anchor="ra",
+        )
+        if tick == last:
+            draw.text(
+                (x + MAP_SIZE[0] / 2, 629),
+                f"Время поездки {display_seconds(last / HZ)}",
+                font=font(15),
+                fill=MUTED,
+                anchor="ma",
+            )
+
+    def frame(self, index):
+        shared_tick = min(index * HZ / FPS, self.end_tick)
+        image = Image.new("RGB", FRAME_SIZE, BACK)
+        draw = ImageDraw.Draw(image)
+        draw.text(
+            (24, 11), "Время в управляемом заносе", fill=TEXT, font=font(32, True)
+        )
+        draw.text(
+            (25, 59),
+            f"Карта {self.map_id}   ·   seed {self.seed}   ·   одинаковые начальные условия",
+            fill=MUTED,
+            font=font(17),
+        )
+        draw.text(
+            (1536, 22),
+            display_seconds(shared_tick / HZ),
+            fill=TEXT,
+            font=font(30, True),
+            anchor="ra",
+        )
+        draw.line((24, 87, 1536, 87), fill=GRID)
+        for panel_index in range(len(self.trips)):
+            self.panel(image, draw, panel_index, shared_tick)
+        draw.line((24, 661, 1536, 661), fill=GRID)
+        draw.rectangle((24, 680, 50, 688), fill=VELOCITY)
+        draw.text(
+            (61, 672),
+            "Подтверждённый занос от 0,3 с при продвижении в повороте",
+            fill=MUTED,
+            font=font(17),
+        )
+        return image
+
+    def save(self, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(suffix=".mp4", dir=target.parent, delete=False) as tmp:
+            pending = Path(tmp.name)
+        try:
+            writer = imageio_ffmpeg.write_frames(
+                str(pending),
+                FRAME_SIZE,
+                fps=FPS,
+                codec="libx264",
+                pix_fmt_out="yuv420p",
+                macro_block_size=1,
+                quality=7,
+                output_params=["-movflags", "+faststart", "-threads", "2"],
+            )
+            writer.send(None)
+            try:
+                for index in range(self.frame_count):
+                    writer.send(self.frame(index).tobytes())
+            finally:
+                writer.close()
+            pending.replace(target)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, default=CITY_CHECKPOINT)
+    parser.add_argument("--checkpoint", type=Path, default=DURATION_CHECKPOINT)
+    parser.add_argument("--map", type=int, choices=MAP_IDS, default=0, dest="map_id")
+    parser.add_argument("--seed", type=int, default=FIRST_TEST_SEED)
+    parser.add_argument(
+        "--output", type=Path, default=Path("runs/sustained_drift/city-comparison.mp4")
+    )
+    args = parser.parse_args()
+    if not 0 <= args.seed < 2**32:
+        parser.error("seed must be an unsigned 32-bit integer")
+    models = [load_checkpoint(path)[0] for path in (args.reference, args.checkpoint)]
+    if any(
+        w["actor_0_weight"].shape[0] != 33 or w["actor_2_bias"].shape != (3,)
+        for w in models
+    ):
+        parser.error("both city checkpoints must have 33 inputs and three controls")
+    params, trips = collect_trips(models, args.map_id, args.seed)
+    Comparison(params, trips, args.map_id, args.seed).save(args.output)
+    for name, trip in zip(("original", "sustained"), trips):
+        print(
+            f"{name}: {trip.outcome}, {len(trip.frames) - 1} ticks, {trip.frames[-1].clock.seconds()[0]:.1f} s drift"
+        )
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

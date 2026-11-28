@@ -39,7 +39,7 @@ def read_driving_keys(events, *, capture_taps):
     return drive, steer, down(pygame.K_SPACE), down(pygame.K_LSHIFT, pygame.K_RSHIFT)
 
 
-def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
+def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False, duration=False):
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -49,11 +49,12 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
     from keyboard_controls import DriftKeyboard
     from record import interpolate_motion, render_frame
 
+    autonomous = autonomous or duration
     # At 40 Hz a quick tap reaches the tires in one 25 ms tick.
     options = {"tire_dynamics": True, "fps": 40, "max_steps": 1440} if drift else {}
     if autonomous:
         from algorithms.drift_ppo import policy_action
-        from algorithms.ppo import load_checkpoint
+        from algorithms.ppo import critic, load_checkpoint
         from drift_street import (
             CITY_CHECKPOINT,
             HORIZON,
@@ -68,7 +69,13 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
     label = "Keyboard / Tire dynamics" if drift else "Keyboard"
     control_hint = None
     if autonomous:
-        weights, _ = load_checkpoint(CITY_CHECKPOINT)
+        checkpoint = CITY_CHECKPOINT
+        if duration:
+            from evaluate_drift_duration import DURATION_CHECKPOINT
+            from watch_drift_duration import DriftClock
+
+            checkpoint = DURATION_CHECKPOINT
+        weights, _ = load_checkpoint(checkpoint)
         route = prepare_route(initial.path_array, initial.path_arclength)
         observation_width = weights["actor_0_weight"].shape[0]
 
@@ -77,10 +84,16 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
             features, _ = street_policy_observation(
                 taxi, route, native_obs, width=observation_width
             )
-            return policy_action(weights, features)
+            value = critic(weights, features) if duration else None
+            return policy_action(weights, features), value
 
-        label = "PPO / Tire dynamics"
+        label = "PPO / Sustained drift" if duration else "PPO / Tire dynamics"
         control_hint = "PPO controls the pedals, steering and rear handbrake.    R  next start    Esc  quit"
+        if duration:
+
+            @jax.jit
+            def update_drift_clock(counter, taxi, collision):
+                return counter.advance(taxi, route, params, collision)
     pygame.display.init()
     clock = pygame.time.Clock()
     screen = None
@@ -97,6 +110,14 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
             case_key = jax.random.fold_in(jax.random.PRNGKey(seed), map_id)
             reset_key, dynamics_key, _ = jax.random.split(case_key, 3)
             obs, state = RoboTaxiEnv.reset(reset_key, params, initial)
+            previous_drift = drift_times = None
+            previous_value = state_value = None
+            if policy is not None:
+                next_action, state_value = policy(state, obs)
+                previous_value = state_value
+            if duration:
+                counter = DriftClock.start(state, route)
+                previous_drift = drift_times = counter.seconds()
             trail = [np.asarray(state.agent_pos)]
             previous_state, previous_obs = state, obs
             frame_index = frames_per_step
@@ -123,6 +144,8 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
                     outcome=status if at_tick else "Running",
                     episode_return=total if at_tick else previous_total,
                     control_hint=control_hint,
+                    drift_times=drift_times if at_tick else previous_drift,
+                    state_value=state_value if at_tick else previous_value,
                 )
                 if screen is None:
                     screen = pygame.display.set_mode(frame.size)
@@ -144,7 +167,7 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
                 if done:
                     continue
                 if policy is not None:
-                    action = policy(state, obs)
+                    action = next_action
                 else:
                     drive, steer, brake, handbrake = read_driving_keys(events, capture_taps=drift)
                     if drift:
@@ -158,6 +181,16 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False):
                 step_key = jax.random.fold_in(dynamics_key, state.time)
                 previous_state, previous_obs, previous_total = state, obs, total
                 obs, state, reward, done, info = RoboTaxiEnv.step(step_key, state, action, params)
+                if policy is not None:
+                    previous_value = state_value
+                    if not done or (duration and info["truncated"]):
+                        next_action, state_value = policy(state, obs)
+                    elif duration:
+                        state_value = 0.0
+                if duration:
+                    previous_drift = drift_times
+                    counter = update_drift_clock(counter, state, info["collision"])
+                    drift_times = counter.seconds()
                 trail.append(np.asarray(state.agent_pos))
                 total += float(reward)
                 frame_index = 1
@@ -177,10 +210,15 @@ if __name__ == "__main__":
     parser.add_argument("--robotaxi", action="store_true", help="Drive the assignment vehicle")
     parser.add_argument("--drift", action="store_true", help="Drive with tire slip and rear handbrake")
     parser.add_argument("--ppo-drift", action="store_true", help="Watch the trained PPO drive the powered taxi")
+    parser.add_argument(
+        "--ppo-drift-time", action="store_true", help="Watch the PPO trained for sustained drift and arrival"
+    )
     parser.add_argument("--map", type=int, choices=(0, 1, 2), default=0, dest="map_id")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    if args.robotaxi or args.drift or args.ppo_drift:
-        drive_robotaxi(args.map_id, args.seed, drift=args.drift, autonomous=args.ppo_drift)
+    if args.robotaxi or args.drift or args.ppo_drift or args.ppo_drift_time:
+        drive_robotaxi(
+            args.map_id, args.seed, drift=args.drift, autonomous=args.ppo_drift, duration=args.ppo_drift_time
+        )
     else:
         run_course_example()

@@ -1,0 +1,5 @@
+map_id,pairs,both_finished,original_only_finished,sustained_only_finished,neither_finished,mean_scored_gain_s_all_starts,scored_gain_s_95ci_low,scored_gain_s_95ci_high,mean_gain_s_both_finished,both_finished_with_more_drift,both_finished_equal_drift,both_finished_with_less_drift
+0,64,64,0,0,0,1.5078125,1.4671874999999996,1.5468749999999998,1.5078125,64,0,0
+1,64,64,0,0,0,1.7156250000000002,1.6703125,1.7609375000000003,1.7156250000000002,64,0,0
+2,64,64,0,0,0,1.3562499999999997,1.2890625,1.4234375,1.3562500000000002,64,0,0
+all,192,192,0,0,0,1.5265625,1.4953124999999998,1.5562500000000001,1.5265624999999998,192,0,0
