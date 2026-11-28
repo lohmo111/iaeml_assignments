@@ -1,8 +1,11 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 import jax
 import numpy as np
+import pytest
 
+import watch_drift_duration as viewer
 from drift_street import HZ
 from env.robotaxi import RoboTaxiEnv
 from evaluate_drift_duration import advance_clock
@@ -36,3 +39,65 @@ def test_playback_confirms_a_slide_and_freezes_a_finished_panel():
     late = np.asarray(playback.frame(14))
     np.testing.assert_array_equal(early[90:656, :770], late[90:656, :770])
     assert np.any(early[90:656, 794:] != late[90:656, 794:])
+
+
+def recorded_trip(outcome="goal"):
+    frames = [
+        FrameState(
+            SimpleNamespace(time=tick),
+            np.zeros(1),
+            np.zeros(3),
+            DriftClock(0, tick if tick < 4 else 0, 3 if tick >= 3 else 0),
+        )
+        for tick in range(5)
+    ]
+    return Trip(frames, outcome)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "maps"),
+    [([], [0, 1, 2]), (["--all-maps"], [0, 1, 2]), (["--map", "2"], [2])],
+)
+def test_cli_records_requested_maps_in_order(monkeypatch, arguments, maps):
+    monkeypatch.setattr("sys.argv", ["watch_drift_duration.py", *arguments])
+    weights = {"actor_0_weight": np.zeros((33, 1)), "actor_2_bias": np.zeros(3)}
+    monkeypatch.setattr(viewer, "load_checkpoint", lambda _: (weights, {}))
+    monkeypatch.setattr(
+        viewer,
+        "collect_trips",
+        lambda models, map_id, seed: (None, [recorded_trip()] * 2),
+    )
+    written = []
+    monkeypatch.setattr(
+        viewer,
+        "save_video",
+        lambda target, segments: written.append(
+            (target.name, [s.map_id for s in segments])
+        ),
+    )
+    viewer.main()
+    assert written == [
+        ("all-maps.mp4" if len(maps) > 1 else "city-comparison.mp4", maps)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "wrong"), [("steps", "5"), ("drift_ticks", "2"), ("success", "False")]
+)
+def test_recorded_trip_must_agree_with_its_policy_and_map(field, wrong):
+    trips = [recorded_trip(), recorded_trip("collision")]
+    goal = {
+        "steps": "4",
+        "drift_ticks": "3",
+        "success": "True",
+        "collision": "False",
+        "timeout": "False",
+    }
+    collision = {**goal, "success": "False", "collision": "True"}
+    rows = {("original", 1, 78000): goal, ("sustained", 1, 78000): collision}
+    viewer.verify_trips(trips, 1, 78000, rows)
+    with pytest.raises(ValueError, match="missing original, map 2"):
+        viewer.verify_trips(trips, 2, 78000, rows)
+    goal[field] = wrong
+    with pytest.raises(ValueError, match="mismatch for original, map 1"):
+        viewer.verify_trips(trips, 1, 78000, rows)

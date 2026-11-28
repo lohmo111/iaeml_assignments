@@ -1,6 +1,7 @@
 """Render both city PPO policies from the same reset on a shared simulation clock."""
 
 import argparse
+import csv
 import math
 from functools import partial
 from pathlib import Path
@@ -50,7 +51,12 @@ from record import (
 FPS = HZ * 2
 FRAME_SIZE = (1560, 704)
 MAP_SIZE = (742, 372)
-OUTCOME_LABELS = {"goal": "Финиш", "collision": "Столкновение", "timeout": "Лимит времени"}
+OUTCOME_LABELS = {
+    "goal": "Финиш",
+    "collision": "Столкновение",
+    "timeout": "Лимит времени",
+}
+POLICY_NAMES = ("original", "sustained")
 
 
 class DriftClock(NamedTuple):
@@ -253,16 +259,21 @@ class Comparison:
                 anchor="ma",
             )
 
-    def frame(self, index):
+    def frame(self, index, *, show_map_title=False):
         shared_tick = min(index * HZ / FPS, self.end_tick)
         image = Image.new("RGB", FRAME_SIZE, BACK)
         draw = ImageDraw.Draw(image)
-        draw.text(
-            (24, 11), "Время в управляемом заносе", fill=TEXT, font=font(32, True)
-        )
+        title = "Время в управляемом заносе"
+        map_name = f"Карта {self.map_id}"
+        caption = f"seed {self.seed}   ·   одинаковые начальные условия"
+        if show_map_title:
+            title = f"{map_name}   ·   {title}"
+        else:
+            caption = f"{map_name}   ·   {caption}"
+        draw.text((24, 11), title, fill=TEXT, font=font(32, True))
         draw.text(
             (25, 59),
-            f"Карта {self.map_id}   ·   seed {self.seed}   ·   одинаковые начальные условия",
+            caption,
             fill=MUTED,
             font=font(17),
         )
@@ -287,39 +298,89 @@ class Comparison:
         return image
 
     def save(self, target):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(suffix=".mp4", dir=target.parent, delete=False) as tmp:
-            pending = Path(tmp.name)
+        save_video(target, [self])
+
+
+def save_video(target, segments):
+    """Encode successive map comparisons into a single video, at the same simulation speed."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(suffix=".mp4", dir=target.parent, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        writer = imageio_ffmpeg.write_frames(
+            str(pending),
+            FRAME_SIZE,
+            fps=FPS,
+            codec="libx264",
+            pix_fmt_out="yuv420p",
+            macro_block_size=1,
+            quality=7,
+            output_params=["-movflags", "+faststart", "-threads", "2"],
+        )
+        writer.send(None)
         try:
-            writer = imageio_ffmpeg.write_frames(
-                str(pending),
-                FRAME_SIZE,
-                fps=FPS,
-                codec="libx264",
-                pix_fmt_out="yuv420p",
-                macro_block_size=1,
-                quality=7,
-                output_params=["-movflags", "+faststart", "-threads", "2"],
-            )
-            writer.send(None)
-            try:
-                for index in range(self.frame_count):
-                    writer.send(self.frame(index).tobytes())
-            finally:
-                writer.close()
-            pending.replace(target)
+            for segment in segments:
+                for frame in range(segment.frame_count):
+                    writer.send(
+                        segment.frame(frame, show_map_title=len(segments) > 1).tobytes()
+                    )
         finally:
-            pending.unlink(missing_ok=True)
+            writer.close()
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def verify_trips(trips, map_id, seed, episodes):
+    """Require the recorded terminal state, physical clock and duration to match the evaluation."""
+    for name, trip in zip(POLICY_NAMES, trips, strict=True):
+        key = (name, map_id, seed)
+        if key not in episodes:
+            raise ValueError(f"Evaluation is missing {name}, map {map_id}, seed {seed}")
+        row = episodes[key]
+        expected = (
+            int(row["steps"]),
+            int(row["drift_ticks"]),
+            row["success"] == "True",
+            row["collision"] == "True",
+            row["timeout"] == "True",
+        )
+        final = trip.frames[-1]
+        recorded = (
+            int(final.taxi.time),
+            int(final.clock.total_ticks),
+            trip.outcome == "goal",
+            trip.outcome == "collision",
+            trip.outcome == "timeout",
+        )
+        if recorded != expected or len(trip.frames) != expected[0] + 1:
+            raise ValueError(
+                f"Replay mismatch for {name}, map {map_id}, seed {seed}: {recorded} vs {expected}"
+            )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=CITY_CHECKPOINT)
     parser.add_argument("--checkpoint", type=Path, default=DURATION_CHECKPOINT)
-    parser.add_argument("--map", type=int, choices=MAP_IDS, default=0, dest="map_id")
+    maps = parser.add_mutually_exclusive_group()
+    maps.add_argument(
+        "--map", type=int, choices=MAP_IDS, dest="map_id", help="Record only this map"
+    )
+    maps.add_argument(
+        "--all-maps",
+        action="store_const",
+        const=None,
+        dest="map_id",
+        help="Record maps 0, 1 and 2 in order (default)",
+    )
     parser.add_argument("--seed", type=int, default=FIRST_TEST_SEED)
+    parser.add_argument("--output", type=Path, help="Write the H.264 comparison here")
     parser.add_argument(
-        "--output", type=Path, default=Path("runs/sustained_drift/city-comparison.mp4")
+        "--verify-episodes",
+        type=Path,
+        metavar="CSV",
+        help="Compare each policy's terminal tick, outcome and drift time against the evaluation",
     )
     args = parser.parse_args()
     if not 0 <= args.seed < 2**32:
@@ -330,13 +391,30 @@ def main():
         for w in models
     ):
         parser.error("both city checkpoints must have 33 inputs and three controls")
-    params, trips = collect_trips(models, args.map_id, args.seed)
-    Comparison(params, trips, args.map_id, args.seed).save(args.output)
-    for name, trip in zip(("original", "sustained"), trips):
-        print(
-            f"{name}: {trip.outcome}, {len(trip.frames) - 1} ticks, {trip.frames[-1].clock.seconds()[0]:.1f} s drift"
-        )
-    print(args.output)
+    episodes = None
+    if args.verify_episodes:
+        with args.verify_episodes.open(encoding="utf8", newline="") as source:
+            episodes = {
+                (r["policy"], int(r["map_id"]), int(r["seed"])): r
+                for r in csv.DictReader(source)
+            }
+    map_ids = MAP_IDS if args.map_id is None else (args.map_id,)
+    segments = []
+    for map_id in map_ids:
+        params, trips = collect_trips(models, map_id, args.seed)
+        if episodes is not None:
+            verify_trips(trips, map_id, args.seed, episodes)
+        segments.append(Comparison(params, trips, map_id, args.seed))
+        for name, trip in zip(POLICY_NAMES, trips, strict=True):
+            print(
+                f"map {map_id} {name}: {trip.outcome}, {len(trip.frames) - 1} ticks, "
+                f"{trip.frames[-1].clock.seconds()[0]:.1f} s drift",
+                flush=True,
+            )
+    filename = "all-maps.mp4" if len(segments) > 1 else "city-comparison.mp4"
+    output = args.output or Path("runs/sustained_drift") / filename
+    save_video(output, segments)
+    print(output)
 
 
 if __name__ == "__main__":

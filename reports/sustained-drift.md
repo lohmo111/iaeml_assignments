@@ -2,15 +2,17 @@
 
 Ветка `experiment/sustained-drift` продолжает эксперимент с управляемым задним тормозом. Стартовой точкой послужила обученная городская модель из коммита `620d48b`. У неё 33 входа, включая 16 лучей лидара, и три действия — тяга с рабочим тормозом, руль и ручник. Прежняя и новая политики ездят на одном такси с пределом продольной скорости 11 м/с. [Стартовые веса](../artifacts/drift_policy/city/ppo_drift.npz) · [Физика](tire-slip.md)
 
-## Посмотреть заезд
+## Посмотреть все три карты
 
 Из корня этой ветки выполните
 
 ~~~powershell
-.\.venv\Scripts\python.exe src/main.py --ppo-drift-time --map 0 --seed 78000
+.\.venv\Scripts\python.exe src/main.py --ppo-drift-time --all-maps --seed 78000
 ~~~
 
-На экране видны общее время в заносе, длительность текущей непрерывной серии и прогноз критика `V` в баллах оставшейся поездки. R запускает следующее начальное состояние, Esc закрывает окно. Флаг `--ppo-drift` запускает прежнюю городскую PPO на той же карте. [Синхронное видео обеих моделей](../artifacts/sustained_drift/videos/city-comparison.mp4)
+Симулятор последовательно показывает карты 0, 1 и 2 с одним seed. На экране видны общее время в заносе, длительность текущей серии и прогноз критика `V`. Итоги первых двух карт видны по 1,5 с. После третьей карты остаётся итог последней поездки. R начинает серию с карты 0 со следующим seed, Esc закрывает окно. Для поездок только на карте 1 замените `--all-maps` на `--map 1`. Флаг `--ppo-drift` загружает прежнюю городскую PPO. [Синхронное видео обеих моделей на трёх картах](../artifacts/sustained_drift/videos/all-maps.mp4)
+
+При обучении каждый сброс среды выбирал карту случайно из 0, 1 и 2. В первом пакете из 96 машин начальные карты распределились как 31 / 33 / 32 на первой фазе и 31 / 26 / 39 на второй. Эти числа получены повторением сброса с фактическими семенами тренера 211 и 307. Для итоговой проверки использованы ровно 64 полных старта на каждой карте. [Выбор карты при обучении](../src/env/drift_city_training.py) · [Параметры обеих фаз](../artifacts/sustained_drift/TRAINING.md) · [Результаты по картам](../artifacts/sustained_drift/evaluation/summary.csv)
 
 ## За что начисляются баллы
 
@@ -64,5 +66,5 @@
 
 ~~~powershell
 .\.venv\Scripts\python.exe src/evaluate_drift_duration.py --seed-start 78000 --seeds 64 --output-dir runs/check-duration/evaluation
-.\.venv\Scripts\python.exe src/watch_drift_duration.py --map 0 --seed 78000 --output runs/check-duration/city-comparison.mp4
+.\.venv\Scripts\python.exe src/watch_drift_duration.py --all-maps --seed 78000 --verify-episodes runs/check-duration/evaluation/episodes.csv --output runs/check-duration/all-maps.mp4
 ~~~
