@@ -3,7 +3,13 @@ import numpy as np
 
 from algorithms import ppo
 from env.drift_city_training import DRIFT_REWARD_PER_SECOND, duration_credit
-from train_drift_policy import confirmed_drift_ticks, duration_rank
+from train_drift_policy import (
+    angle_metrics,
+    angle_rank,
+    confirmed_drift_mask,
+    confirmed_drift_ticks,
+    duration_rank,
+)
 
 
 def test_confirmed_seconds_keep_the_first_two_ticks_of_a_sustained_slide():
@@ -63,3 +69,32 @@ def test_duration_reward_raises_value_target_before_the_manoeuvre_within_its_epi
         delta = np.asarray(with_drift - without)[:, 0]
         np.testing.assert_array_equal(delta[[0, 1, 7]], 0.0)
         np.testing.assert_allclose(delta[2], expected, atol=1e-5)
+
+
+def test_angle_averages_only_the_ticks_of_confirmed_slides_and_normalizes_by_trip_time():
+    sliding = np.array([[1, 1, 1, 0, 1, 0], [0, 0, 1, 1, 0, 0]], dtype=bool)
+    degrees = np.array([[12, 18, 24, -50, 80, -60], [25, 25, 90, 90, 15, 15]])
+    mean, weighted = angle_metrics(
+        confirmed_drift_mask(sliding), np.deg2rad(degrees), np.array([6, 6])
+    )
+    np.testing.assert_allclose(mean, [18.0, 0.0])
+    np.testing.assert_allclose(weighted, [9.0, 0.0])
+
+
+def test_angle_ranking_protects_finishes_and_duration_before_favouring_large_angles():
+    def rank(worst, arrivals, seconds, angle, integral):
+        return angle_rank(
+            {
+                "worst_map_arrivals": worst,
+                "arrivals": arrivals,
+                "mean_drift_s_on_arrivals": seconds,
+                "mean_outward_angle_deg_on_arrivals": angle,
+                "mean_angle_time_per_trip_deg": integral,
+            },
+            4.6,
+        )
+
+    assert rank(32, 96, 4.6, 17, 7) > rank(31, 95, 6.0, 40, 21)
+    assert rank(32, 96, 4.6, 17, 7) > rank(32, 96, 4.59, 40, 21)
+    assert rank(32, 96, 4.6, 22, 7) > rank(32, 96, 5.3, 21, 12)
+    assert rank(32, 96, 4.6, 22, 9) > rank(32, 96, 4.6, 22, 8)

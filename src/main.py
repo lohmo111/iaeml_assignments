@@ -43,7 +43,9 @@ def read_driving_keys(events, *, capture_taps):
     return drive, steer, down(pygame.K_SPACE), down(pygame.K_LSHIFT, pygame.K_RSHIFT)
 
 
-def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False, duration=False, all_maps=False):
+def drive_robotaxi(
+    map_id, seed, *, drift=False, autonomous=False, duration=False, all_maps=False, duration_only=False
+):
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -54,6 +56,7 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False, duration=Fals
     from record import interpolate_motion, render_frame
 
     autonomous = autonomous or duration
+    angle = duration and not duration_only
     # At 40 Hz a quick tap reaches the tires in one 25 ms tick.
     options = {"tire_dynamics": True, "fps": 40, "max_steps": 1440} if drift else {}
     if autonomous:
@@ -74,10 +77,11 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False, duration=Fals
     if autonomous:
         checkpoint = CITY_CHECKPOINT
         if duration:
+            from evaluate_drift_angle import ANGLE_CHECKPOINT
             from evaluate_drift_duration import DURATION_CHECKPOINT
             from watch_drift_duration import DriftClock
 
-            checkpoint = DURATION_CHECKPOINT
+            checkpoint = ANGLE_CHECKPOINT if angle else DURATION_CHECKPOINT
         weights, _ = load_checkpoint(checkpoint)
         observation_width = weights["actor_0_weight"].shape[0]
 
@@ -90,12 +94,14 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False, duration=Fals
             return policy_action(weights, features), value
 
         label = "PPO / Sustained drift" if duration else "PPO / Tire dynamics"
+        if angle:
+            label = "PPO / Drift time + angle"
         control_hint = "PPO controls the pedals, steering and rear handbrake.    R  next start    Esc  quit"
         if duration:
 
             @partial(jax.jit, static_argnames=("params",))
             def update_drift_clock(counter, taxi, route, params, collision):
-                return counter.advance(taxi, route, params, collision)
+                return counter.advance(taxi, route, params, collision, measure_angle=angle)
 
     map_ids = CITY_MAPS if all_maps else (map_id,)
     maps = []
@@ -172,6 +178,7 @@ def drive_robotaxi(map_id, seed, *, drift=False, autonomous=False, duration=Fals
                     control_hint=control_hint,
                     drift_times=drift_times if at_tick else previous_drift,
                     state_value=state_value if at_tick else previous_value,
+                    show_body_angle=duration,
                 )
                 if screen is None:
                     screen = pygame.display.set_mode(frame.size)
@@ -243,7 +250,10 @@ def main(argv=None):
     parser.add_argument("--drift", action="store_true", help="Drive with tire slip and rear handbrake")
     parser.add_argument("--ppo-drift", action="store_true", help="Watch the trained PPO drive the powered taxi")
     parser.add_argument(
-        "--ppo-drift-time", action="store_true", help="Watch the PPO trained for sustained drift and arrival"
+        "--ppo-drift-time", action="store_true", help="Watch the PPO trained for drift duration, body angle and arrival"
+    )
+    parser.add_argument(
+        "--duration-only", action="store_true", help="Use the previous duration-reward PPO with --ppo-drift-time"
     )
     maps = parser.add_mutually_exclusive_group()
     maps.add_argument("--map", type=int, choices=CITY_MAPS, dest="map_id", help="Stay on one city map")
@@ -253,6 +263,8 @@ def main(argv=None):
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.duration_only and not args.ppo_drift_time:
+        parser.error("--duration-only requires --ppo-drift-time")
     if args.all_maps and not (args.ppo_drift or args.ppo_drift_time):
         parser.error("--all-maps requires --ppo-drift-time or --ppo-drift")
     if args.robotaxi or args.drift or args.ppo_drift or args.ppo_drift_time:
@@ -262,6 +274,7 @@ def main(argv=None):
             drift=args.drift,
             autonomous=args.ppo_drift,
             duration=args.ppo_drift_time,
+            duration_only=args.duration_only,
             all_maps=args.all_maps or (args.ppo_drift_time and args.map_id is None),
         )
     else:

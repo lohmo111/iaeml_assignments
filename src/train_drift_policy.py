@@ -34,6 +34,8 @@ DEFAULTS = Config(
 VALIDATION_SEEDS = tuple(range(31000, 31008))
 CITY_VALIDATION_SEEDS = tuple(range(32000, 32008))
 DURATION_VALIDATION_SEEDS = tuple(range(44100, 44132))
+ANGLE_VALIDATION_SEEDS = tuple(range(46200, 46232))
+DURATION_TOLERANCE_S = 0.1
 
 
 def training_step(key, state, action, functions):
@@ -161,13 +163,17 @@ def make_validation(env=drift_course, street=False, seeds=None):
     return compare
 
 
-def confirmed_drift_ticks(drift):
-    """Count every tick belonging to a period of at least three consecutive ticks."""
+def confirmed_drift_mask(drift):
+    """Mark every tick belonging to a period of at least three consecutive ticks."""
     triples = drift[:, :-2] & drift[:, 1:-1] & drift[:, 2:]
     confirmed = np.zeros_like(drift)
     for offset in range(3):
         confirmed[:, offset : offset + triples.shape[1]] |= triples
-    return confirmed.sum(axis=1)
+    return confirmed
+
+
+def confirmed_drift_ticks(drift):
+    return confirmed_drift_mask(drift).sum(axis=1)
 
 
 def duration_rank(report):
@@ -179,20 +185,69 @@ def duration_rank(report):
     )
 
 
-def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS):
+def angle_rank(report, duration_floor_s):
+    seconds = report["mean_drift_s_on_arrivals"]
+    angle = report["mean_outward_angle_deg_on_arrivals"]
+    passed = seconds >= duration_floor_s
+    return (
+        report["worst_map_arrivals"],
+        report["arrivals"],
+        passed,
+        angle if passed else seconds,
+        report["mean_angle_time_per_trip_deg"] if passed else angle,
+    )
+
+
+def angle_metrics(confirmed, angles_rad, live_ticks):
+    """Return one mean body slip and one angle-time share per complete trip."""
+    # A successful trip with no confirmed slide contributes zero to both averages.
+    degrees = np.where(confirmed, np.rad2deg(angles_rad), 0.0)
+    totals = degrees.sum(axis=1, dtype=np.float64)
+    return totals / np.maximum(confirmed.sum(axis=1), 1), totals / np.maximum(
+        live_ticks, 1
+    )
+
+
+def verify_angle_phase(run, metadata):
+    """Recompute a phase winner after intermediate weights have been archived."""
+    first = max(1, metadata["select_after_update"])
+    with (run / "validation.csv").open(encoding="utf-8", newline="") as stream:
+        candidates = [
+            {k: float(v) for k, v in row.items()}
+            for row in csv.DictReader(stream)
+            if int(row["update"]) >= first
+        ]
+    if not candidates:
+        raise ValueError(f"Missing eligible validation rows in {run}")
+    winner = max(
+        candidates,
+        key=lambda row: (angle_rank(row, metadata["duration_floor_s"]), row["update"]),
+    )
+    if int(winner["update"]) != metadata["selected_update"] or any(
+        winner[k] != v for k, v in metadata["selected_validation"].items()
+    ):
+        raise ValueError(
+            f"Published checkpoint does not match the development table in {run}"
+        )
+
+
+def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS, *, angle=False):
     cases = [(map_id, seed) for map_id in (0, 1, 2) for seed in seeds]
     maps, seed_values = map(np.asarray, zip(*cases))
+    reset, step = (
+        (env.angle_reset, env.angle_step)
+        if angle
+        else (env.duration_reset, env.duration_step)
+    )
 
     def episode(weights, map_id, seed):
         key = jax.random.fold_in(jax.random.PRNGKey(seed), map_id)
-        state, obs = env.duration_reset(
-            jax.random.split(key, 3)[0], map_id=map_id, full_start=True
-        )
+        state, obs = reset(jax.random.split(key, 3)[0], map_id=map_id, full_start=True)
 
         def drive(carry, _):
             state, obs, live = carry
             action = drift_ppo.policy_action(weights, obs)
-            following, next_obs, reward, done, info = env.duration_step(state, action)
+            following, next_obs, reward, done, info = step(state, action)
             sample = (
                 live,
                 live & info["success"],
@@ -200,6 +255,8 @@ def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS):
                 jnp.where(live, reward, 0),
                 obs,
             )
+            if angle:
+                sample += (info["outward_body_angle_rad"],)
             return (following, next_obs, live & ~done), sample
 
         _, samples = jax.lax.scan(
@@ -210,11 +267,12 @@ def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS):
     batch = jax.jit(jax.vmap(episode, in_axes=(None, 0, 0)))
 
     def compare(weights):
-        active, goals, drift, reward, _ = jax.device_get(
+        active, goals, drift, reward, _, *angles = jax.device_get(
             batch(weights, maps, seed_values)
         )
         success = goals.any(axis=1)
-        seconds = confirmed_drift_ticks(drift) / env.HZ
+        confirmed = confirmed_drift_mask(drift)
+        seconds = confirmed.sum(axis=1) / env.HZ
         arrivals = int(success.sum())
         count_per_map = [int(success[maps == map_id].sum()) for map_id in (0, 1, 2)]
         report = {
@@ -226,16 +284,31 @@ def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS):
             "mean_trip_s": float(active.sum(axis=1).mean() / env.HZ),
             "mean_return": float(reward.sum(axis=1).mean()),
         }
+        if angle:
+            trip_angles, integrated = angle_metrics(
+                confirmed, angles[0], active.sum(axis=1)
+            )
+            report["mean_outward_angle_deg_on_arrivals"] = (
+                float(trip_angles[success].mean()) if arrivals else 0.0
+            )
+            report["mean_angle_time_per_trip_deg"] = (
+                float(integrated[success].mean()) if arrivals else 0.0
+            )
+            report["arrivals_with_drift"] = int((success & (seconds > 0)).sum())
         for map_id, count in enumerate(count_per_map):
             arrived = success & (maps == map_id)
             report[f"map{map_id}_arrivals"] = count
             report[f"map{map_id}_drift_s_on_arrivals"] = (
                 float(seconds[arrived].mean()) if count else 0.0
             )
+            if angle:
+                report[f"map{map_id}_mean_outward_deg"] = (
+                    float(trip_angles[arrived].mean()) if count else 0.0
+                )
         return report
 
     def critic_check(before, after, gamma):
-        active, goals, _, rewards, observations = jax.device_get(
+        active, goals, _, rewards, observations, *_ = jax.device_get(
             batch(after, maps, seed_values)
         )
         # Complete, successful trips have no timeout bootstrap and a known terminal return.
@@ -271,22 +344,25 @@ def make_duration_validation(env, seeds=DURATION_VALIDATION_SEEDS):
     return compare, critic_check
 
 
-def select_duration_runs(output, runs, initial_checkpoint):
-    """Compare a chain of duration runs on their fixed, common development panel."""
+def select_duration_runs(output, runs, initial_checkpoint, *, angle=False):
+    """Compare a chain of runs on their fixed, common development panel."""
     from env import drift_city_training as env
 
     initial, initial_meta = ppo.load_checkpoint(initial_checkpoint)
     initial_hash = hashlib.sha256(initial_checkpoint.read_bytes()).hexdigest()
     parent_hash = initial_hash
     best_rank, chosen = None, None
+    expected_seeds = ANGLE_VALIDATION_SEEDS if angle else DURATION_VALIDATION_SEEDS
+    expected_domain = "street-angle" if angle else "street-duration"
+    duration_floor_s = None
     phases = []
     for run in runs:
         if run.resolve() == output.resolve():
             raise ValueError("Use separate output and phase directories")
         meta = json.loads((run / "training_run.json").read_text(encoding="utf-8"))
         if (
-            meta["domain"] != "street-duration"
-            or tuple(meta["validation_seeds"]) != DURATION_VALIDATION_SEEDS
+            meta["domain"] != expected_domain
+            or tuple(meta["validation_seeds"]) != expected_seeds
         ):
             raise ValueError(
                 "The phases must use the same duration objective and development starts"
@@ -308,19 +384,29 @@ def select_duration_runs(output, runs, initial_checkpoint):
             "sha256": file_hash,
         }
         phases.append(phase)
-        rank = duration_rank(phase["validation"])
+        if angle:
+            verify_angle_phase(run, meta)
+            if duration_floor_s is None:
+                duration_floor_s = meta["duration_floor_s"]
+            elif meta["duration_floor_s"] != duration_floor_s:
+                raise ValueError(
+                    "Every angle phase must use the duration floor of the initial driver"
+                )
+            rank = angle_rank(phase["validation"], duration_floor_s)
+        else:
+            rank = duration_rank(phase["validation"])
         if best_rank is None or rank >= best_rank:
             best_rank, chosen, winner = rank, path, phase
 
     if chosen is None:
         raise ValueError("Provide at least one duration training phase")
     env.prepare()
-    _, critic_check = make_duration_validation(env)
+    _, critic_check = make_duration_validation(env, expected_seeds, angle=angle)
     final_weights, checkpoint = ppo.load_checkpoint(chosen)
     prior_steps = initial_meta["environment_steps"]
     summary = {
         "checkpoint_rule": checkpoint["checkpoint_rule"],
-        "development_seeds": DURATION_VALIDATION_SEEDS,
+        "development_seeds": expected_seeds,
         "phases": phases,
         "initial_sha256": initial_hash,
         "selected": winner,
@@ -332,6 +418,8 @@ def select_duration_runs(output, runs, initial_checkpoint):
             initial, final_weights, checkpoint["config"]["gamma"]
         ),
     }
+    if angle:
+        summary["duration_floor_s"] = duration_floor_s
     output.mkdir(parents=True, exist_ok=True)
     temporary = output / "ppo_drift.npz.tmp"
     shutil.copyfile(chosen, temporary)
@@ -410,9 +498,16 @@ def write_row(stream, writer, row):
 
 
 def train_policy(
-    config, output, save_every, warm_start=None, select_after=0, domain="course"
+    config,
+    output,
+    save_every,
+    warm_start=None,
+    select_after=0,
+    domain="course",
+    training_map_weights=None,
 ):
-    duration = domain == "street-duration"
+    angle = domain == "street-angle"
+    duration = angle or domain == "street-duration"
     street = duration or domain == "street"
     if street:
         from env import drift_city_training as env
@@ -420,9 +515,31 @@ def train_policy(
         env.prepare()
     else:
         env = drift_course
-    reset, step = (
-        (env.duration_reset, env.duration_step) if duration else (env.reset, env.step)
-    )
+    if angle:
+        reset, step = env.angle_reset, env.angle_step
+    elif duration:
+        reset, step = env.duration_reset, env.duration_step
+    else:
+        reset, step = env.reset, env.step
+    if training_map_weights is not None:
+        probabilities = np.asarray(training_map_weights, dtype=float)
+        if (
+            not street
+            or probabilities.shape != (3,)
+            or not np.isfinite(probabilities).all()
+            or np.any(probabilities <= 0)
+        ):
+            raise ValueError(
+                "Map sampling requires a city domain and three positive finite weights"
+            )
+        probabilities = probabilities / probabilities.sum()
+        map_logits = jnp.log(jnp.asarray(probabilities, jnp.float32))
+        city_reset = reset
+
+        def reset(key):
+            map_id = jax.random.categorical(jax.random.fold_in(key, 621), map_logits)
+            return city_reset(key, map_id=map_id)
+
     config = replace(config, horizon=env.HORIZON)
     if (
         min(
@@ -465,6 +582,7 @@ def train_policy(
         prior_steps = int(earlier.get("environment_steps", 0))
     else:
         weights = drift_ppo.init_weights(init_key, obs.shape[-1], config.hidden_size)
+        earlier = {}
         prior_steps = 0
     gradient_steps = config.updates * config.epochs * config.minibatches
     schedule = optax.linear_schedule(
@@ -497,8 +615,12 @@ def train_policy(
     )
     compiled = update.lower(runner, placeholders).compile()
     if duration:
-        validate, critic_check = make_duration_validation(env)
-        validation_seeds = DURATION_VALIDATION_SEEDS
+        validation_seeds = (
+            ANGLE_VALIDATION_SEEDS if angle else DURATION_VALIDATION_SEEDS
+        )
+        validate, critic_check = make_duration_validation(
+            env, validation_seeds, angle=angle
+        )
     else:
         validate = make_validation(env, street=street)
         validation_seeds = CITY_VALIDATION_SEEDS if street else VALIDATION_SEEDS
@@ -532,6 +654,18 @@ def train_policy(
             else "Highest score on fixed development seeds at eligible periodic snapshots, latest tie."
         ),
     }
+    if angle:
+        base["reward_source_lf_sha256"] = hashlib.sha256(
+            Path(env.__file__).read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+        base["checkpoint_rule"] = (
+            "Maximise worst per-map then total arrivals on 32 starts per map. Require at least the initial "
+            "driver's mean drift seconds per successful trip minus 0.1 s. Among eligible snapshots maximise "
+            "mean per-trip outward body slip angle on confirmed drift ticks, then mean per-trip "
+            "angle-time integral divided by trip time. Below the duration floor prefer longer drift; latest exact tie."
+        )
+    if training_map_weights is not None:
+        base["training_map_probabilities"] = probabilities.tolist()
     with (
         (output / "training.csv").open("w", encoding="utf-8", newline="") as log,
         (output / "validation.csv").open(
@@ -540,6 +674,17 @@ def train_policy(
     ):
         if duration:
             initial_validation = validate(weights)
+            if angle:
+                # Later stages carry the original floor in the warm-start metadata.
+                duration_floor_s = earlier.get(
+                    "duration_floor_s",
+                    max(
+                        0.0,
+                        initial_validation["mean_drift_s_on_arrivals"]
+                        - DURATION_TOLERANCE_S,
+                    ),
+                )
+                base["duration_floor_s"] = duration_floor_s
             validation_writer = write_row(
                 validation_log, validation_writer, dict(update=0, **initial_validation)
             )
@@ -570,14 +715,24 @@ def train_policy(
             )
             file = checkpoints / f"update_{i:04d}.npz"
             ppo.save_checkpoint(file, runner.weights, metadata)
-            rank = duration_rank(report) if duration else (report["score"],)
+            if angle:
+                rank = angle_rank(report, duration_floor_s)
+            elif duration:
+                rank = duration_rank(report)
+            else:
+                rank = (report["score"],)
             if i >= select_after and (best_rank is None or rank >= best_rank):
                 best, best_rank = metadata, rank
                 shutil.copyfile(file, output / "ppo_drift.npz")
             if duration:
+                angle_text = (
+                    f", {report['mean_outward_angle_deg_on_arrivals']:.2f} deg mean body slip"
+                    if angle
+                    else ""
+                )
                 print(
                     f"{i:4d}/{config.updates} | {report['arrivals']}/{3 * len(validation_seeds)} goals "
-                    f"| {report['mean_drift_s_on_arrivals']:.3f} s of confirmed drift per arrival",
+                    f"| {report['mean_drift_s_on_arrivals']:.3f} s of confirmed drift per arrival{angle_text}",
                     flush=True,
                 )
                 continue
@@ -627,7 +782,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("runs/drift-ppo"))
     parser.add_argument(
-        "--domain", choices=("course", "street", "street-duration"), default="course"
+        "--domain",
+        choices=("course", "street", "street-duration", "street-angle"),
+        default="course",
     )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
@@ -642,9 +799,23 @@ def main():
         metavar="PHASE",
         help="Choose among successive duration runs in training order; --warm-start supplies the original weights",
     )
+    selection.add_argument(
+        "--select-angle-runs",
+        nargs="+",
+        type=Path,
+        metavar="PHASE",
+        help="Choose among successive angle runs using the original driver's duration floor",
+    )
     parser.add_argument("--save-every", type=int, default=24)
     parser.add_argument("--select-after", type=int, default=0)
     parser.add_argument("--warm-start", type=Path)
+    parser.add_argument(
+        "--training-map-weights",
+        type=float,
+        nargs=3,
+        metavar=("M0", "M1", "M2"),
+        help="Relative sampling weights for training resets on the three city maps",
+    )
     for name in (
         "seed",
         "num_envs",
@@ -665,21 +836,31 @@ def main():
     if args.pop("select_city_checkpoint"):
         select_street_checkpoint(output)
         return
-    phases = args.pop("select_duration_runs")
+    angle_phases = args.pop("select_angle_runs")
+    phases = args.pop("select_duration_runs") or angle_phases
     if phases:
         if not args["warm_start"]:
             parser.error(
-                "--select-duration-runs requires the original --warm-start checkpoint"
+                "Phase selection requires the original --warm-start checkpoint"
             )
-        report = select_duration_runs(output, phases, args["warm_start"])
+        report = select_duration_runs(
+            output, phases, args["warm_start"], angle=bool(angle_phases)
+        )
         print(json.dumps(report["selected"], indent=2))
         return
     every = args.pop("save_every")
     select_after = args.pop("select_after")
     warm_start = args.pop("warm_start")
     domain = args.pop("domain")
+    map_weights = args.pop("training_map_weights")
     train_policy(
-        replace(DEFAULTS, **args), output, every, warm_start, select_after, domain
+        replace(DEFAULTS, **args),
+        output,
+        every,
+        warm_start,
+        select_after,
+        domain,
+        map_weights,
     )
 
 

@@ -1,0 +1,31 @@
+{
+  "map_ids": [
+    0,
+    1,
+    2
+  ],
+  "seed_start": 88300,
+  "seeds_per_map": 64,
+  "predeclared_test_seed_start": 88300,
+  "predeclared_seeds_per_map": 64,
+  "development_seed_range": [
+    46200,
+    46231
+  ],
+  "checkpoint_sha256": {
+    "duration": "f51a94a097ff355e63f7a0e4f46ff696c37d2ffb4b629c7c5cb23af4a7b04f46",
+    "angle": "4b2afab7f84de103401904e2e4f46bafc809870935d6f5b015c69cdeae484518"
+  },
+  "jax": "0.6.2",
+  "platform": "cpu",
+  "control_hz": 10,
+  "max_ticks": 360,
+  "cases": "Native full reset with matched map, seed, traffic and initial conditions; both deterministic actors use the same powered tire dynamics.",
+  "physical_slide": "Measure after each step. Require |curvature|>=0.05/m, strictly forward longitudinal speed, ground speed >=3 m/s, route advance >0.13 m, yaw into the turn >0.18 rad/s, outward rear slip >=18 and <65 degrees and outward body slip >=6 degrees. Exclude collision ticks; count every tick of each uninterrupted run of at least three qualifying ticks.",
+  "body_angle": "Outward body angle = -sign(local route curvature) * degrees(atan2(lateral, longitudinal COM velocity)). This is the angle between the taxi heading and its actual centre-of-mass velocity. Rear axle slip is recorded separately.",
+  "reference": "Primary score: unweighted mean over starts of the trip-wise mean of outward body angle on confirmed ticks. Failed trips and trips with no confirmed drift score zero. Raw quantities also include trips that failed.",
+  "secondary": "Integral is the sum of outward body angle times 0.1 s over confirmed ticks. 30/40 degree durations include every confirmed tick reaching the respective threshold. Overspin counts all moving ticks (ground speed >=3 m/s) with absolute COM body angle >60 degrees, including straight segments, reverse motion and collisions.",
+  "interval": "Paired 95% percentile bootstrap on score differences, resampling seed IDs with all maps held together.",
+  "bootstrap_repeats": 10000,
+  "bootstrap_seed": 793
+}

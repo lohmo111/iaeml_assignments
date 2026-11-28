@@ -26,6 +26,12 @@ from drift_street import (
     route_coordinates,
 )
 from env.robotaxi import RoboTaxiEnv, TireTaxiState
+from evaluate_drift_angle import (
+    ANGLE_CHECKPOINT,
+    FIRST_ANGLE_SEED,
+    advance_angle_sum,
+    angle_sample,
+)
 from evaluate_drift_duration import (
     DURATION_CHECKPOINT,
     FIRST_TEST_SEED,
@@ -45,6 +51,7 @@ from record import (
     VELOCITY,
     draw_city_map,
     font,
+    format_body_angle,
     interpolate_motion,
 )
 
@@ -57,19 +64,36 @@ OUTCOME_LABELS = {
     "timeout": "Лимит времени",
 }
 POLICY_NAMES = ("original", "sustained")
+ANGLE_POLICY_NAMES = ("duration", "angle")
 
 
 class DriftClock(NamedTuple):
     arc: jax.Array
     run_ticks: jax.Array
     total_ticks: jax.Array
+    pending_angle_deg: jax.Array = 0.0
+    total_angle_deg: jax.Array = 0.0
 
     @classmethod
     def start(cls, state, route):
         arc, _, _ = route_coordinates(state.agent_pos, route)
         return cls(arc, jnp.int32(0), jnp.int32(0))
 
-    def advance(self, after, route, params, collision):
+    def advance(self, after, route, params, collision, *, measure_angle=False):
+        if measure_angle:
+            arc, qualifies, outward, _ = angle_sample(
+                after, route, params, self.arc, collision
+            )
+            run, pending, credit, angle_credit = advance_angle_sum(
+                self.run_ticks, self.pending_angle_deg, qualifies, outward
+            )
+            return DriftClock(
+                arc,
+                run,
+                self.total_ticks + credit,
+                pending,
+                self.total_angle_deg + angle_credit,
+            )
         arc, qualifies, _ = duration_sample(after, route, params, self.arc, collision)
         run, credit = advance_clock(self.run_ticks, qualifies)
         return DriftClock(arc, run, self.total_ticks + credit)
@@ -77,6 +101,10 @@ class DriftClock(NamedTuple):
     def seconds(self):
         run = int(self.run_ticks)
         return int(self.total_ticks) / HZ, (run / HZ if run >= MIN_RUN_TICKS else 0.0)
+
+    def mean_body_angle(self):
+        ticks = int(self.total_ticks)
+        return float(self.total_angle_deg) / ticks if ticks else 0.0
 
 
 class FrameState(NamedTuple):
@@ -102,7 +130,7 @@ class Trip(NamedTuple):
         return intervals
 
 
-def collect_trips(weights_pair, map_id, seed):
+def collect_trips(weights_pair, map_id, seed, *, measure_angle=False):
     params, template = RoboTaxiEnv.init_params(
         jax.random.PRNGKey(0),
         map_id=map_id,
@@ -130,7 +158,9 @@ def collect_trips(weights_pair, map_id, seed):
             True,
             obs,
         )
-        clock = clock.advance(following, route, params, info["collision"])
+        clock = clock.advance(
+            following, route, params, info["collision"], measure_angle=measure_angle
+        )
         return (
             following,
             native,
@@ -174,11 +204,12 @@ def display_seconds(value):
 
 
 class Comparison:
-    def __init__(self, params, trips, map_id, seed):
+    def __init__(self, params, trips, map_id, seed, *, angle=False):
         self.params = params
         self.trips = trips
         self.intervals = [trip.drift_intervals() for trip in trips]
         self.map_id, self.seed = map_id, seed
+        self.angle = angle
         self.end_tick = max(len(trip.frames) - 1 for trip in trips)
         self.frame_count = self.end_tick * (FPS // HZ) + 1 + 2 * FPS
 
@@ -205,7 +236,12 @@ class Comparison:
         image.paste(
             scene.crop(MAP_CROP).resize(MAP_SIZE, Image.Resampling.LANCZOS), (x, 142)
         )
-        title = ("Прежняя PPO", "PPO с наградой за длительность заноса")[index]
+        titles = (
+            ("PPO · длительность", "PPO · длительность и угол")
+            if self.angle
+            else ("Прежняя PPO", "PPO с наградой за длительность заноса")
+        )
+        title = titles[index]
         draw.text((x, 97), title, font=font(25, True), fill=TEXT)
         total, current = previous.clock.seconds()
         if tick == last:
@@ -216,19 +252,30 @@ class Comparison:
         else:
             status, colour = "В движении", MUTED
         draw.text((right, 105), status, font=font(17, True), fill=colour, anchor="ra")
-        metrics = (
-            (0, "Время в заносе", display_seconds(total), VELOCITY),
-            (212, "Текущая серия", display_seconds(current), TEXT),
-            (
-                409,
-                "Скорость",
-                f"{math.hypot(taxi.speed, taxi.lateral_speed):.1f} м/с".replace(
-                    ".", ","
-                ),
-                TEXT,
-            ),
-            (601, "Ручник", f"{float(frame.action[2]):.0%}", TEXT),
+        time_metric = (0, "Время в заносе", display_seconds(total), VELOCITY)
+        speed = f"{math.hypot(taxi.speed, taxi.lateral_speed):.1f} м/с".replace(
+            ".", ","
         )
+        if self.angle:
+            beta = format_body_angle(taxi.speed, taxi.lateral_speed).replace(".", ",")
+            mean = (
+                f"{previous.clock.mean_body_angle():.1f}°".replace(".", ",")
+                if total
+                else "—"
+            )
+            metrics = (
+                time_metric,
+                (197, "Угол кузова β", beta, TEXT),
+                (374, "Средний |β| в заносе", mean, VELOCITY),
+                (596, "Скорость", speed, TEXT),
+            )
+        else:
+            metrics = (
+                time_metric,
+                (212, "Текущая серия", display_seconds(current), TEXT),
+                (409, "Скорость", speed, TEXT),
+                (601, "Ручник", f"{float(frame.action[2]):.0%}", TEXT),
+            )
         for offset, label, value, colour in metrics:
             draw.text((x + offset, 518), label, fill=MUTED, font=font(17))
             draw.text((x + offset, 544), value, fill=colour, font=font(31, True))
@@ -263,7 +310,11 @@ class Comparison:
         shared_tick = min(index * HZ / FPS, self.end_tick)
         image = Image.new("RGB", FRAME_SIZE, BACK)
         draw = ImageDraw.Draw(image)
-        title = "Время в управляемом заносе"
+        title = (
+            "Угол кузова в управляемом заносе"
+            if self.angle
+            else "Время в управляемом заносе"
+        )
         map_name = f"Карта {self.map_id}"
         caption = f"seed {self.seed}   ·   одинаковые начальные условия"
         if show_map_title:
@@ -295,6 +346,13 @@ class Comparison:
             fill=MUTED,
             font=font(17),
         )
+        if self.angle:
+            draw.text(
+                (794, 672),
+                "β — угол от носа к скорости центра масс, влево +",
+                fill=MUTED,
+                font=font(17),
+            )
         return image
 
     def save(self, target):
@@ -331,9 +389,10 @@ def save_video(target, segments):
         pending.unlink(missing_ok=True)
 
 
-def verify_trips(trips, map_id, seed, episodes):
+def verify_trips(trips, map_id, seed, episodes, *, angle=False):
     """Require the recorded terminal state, physical clock and duration to match the evaluation."""
-    for name, trip in zip(POLICY_NAMES, trips, strict=True):
+    names = ANGLE_POLICY_NAMES if angle else POLICY_NAMES
+    for name, trip in zip(names, trips, strict=True):
         key = (name, map_id, seed)
         if key not in episodes:
             raise ValueError(f"Evaluation is missing {name}, map {map_id}, seed {seed}")
@@ -357,12 +416,30 @@ def verify_trips(trips, map_id, seed, episodes):
             raise ValueError(
                 f"Replay mismatch for {name}, map {map_id}, seed {seed}: {recorded} vs {expected}"
             )
+        if angle:
+            measured = (
+                final.clock.mean_body_angle(),
+                float(final.clock.total_angle_deg) / HZ,
+            )
+            expected_angles = (
+                float(row["mean_body_angle_deg"]),
+                float(row["body_angle_integral_deg_s"]),
+            )
+            if not np.allclose(measured, expected_angles, atol=0.001, rtol=1e-5):
+                raise ValueError(
+                    f"Body angle mismatch for {name}, map {map_id}, seed {seed}: {measured} vs {expected_angles}"
+                )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=CITY_CHECKPOINT)
-    parser.add_argument("--checkpoint", type=Path, default=DURATION_CHECKPOINT)
+    parser.add_argument(
+        "--angle",
+        action="store_true",
+        help="Compare the duration-only policy with the duration and body angle policy",
+    )
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--checkpoint", type=Path)
     maps = parser.add_mutually_exclusive_group()
     maps.add_argument(
         "--map", type=int, choices=MAP_IDS, dest="map_id", help="Record only this map"
@@ -374,7 +451,7 @@ def main():
         dest="map_id",
         help="Record maps 0, 1 and 2 in order (default)",
     )
-    parser.add_argument("--seed", type=int, default=FIRST_TEST_SEED)
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--output", type=Path, help="Write the H.264 comparison here")
     parser.add_argument(
         "--verify-episodes",
@@ -383,9 +460,27 @@ def main():
         help="Compare each policy's terminal tick, outcome and drift time against the evaluation",
     )
     args = parser.parse_args()
-    if not 0 <= args.seed < 2**32:
+    if args.angle:
+        reference, candidate = DURATION_CHECKPOINT, ANGLE_CHECKPOINT
+        names, default_seed, run_directory = (
+            ANGLE_POLICY_NAMES,
+            FIRST_ANGLE_SEED,
+            "drift_angle",
+        )
+    else:
+        reference, candidate = CITY_CHECKPOINT, DURATION_CHECKPOINT
+        names, default_seed, run_directory = (
+            POLICY_NAMES,
+            FIRST_TEST_SEED,
+            "sustained_drift",
+        )
+    seed = default_seed if args.seed is None else args.seed
+    if not 0 <= seed < 2**32:
         parser.error("seed must be an unsigned 32-bit integer")
-    models = [load_checkpoint(path)[0] for path in (args.reference, args.checkpoint)]
+    models = [
+        load_checkpoint(path)[0]
+        for path in (args.reference or reference, args.checkpoint or candidate)
+    ]
     if any(
         w["actor_0_weight"].shape[0] != 33 or w["actor_2_bias"].shape != (3,)
         for w in models
@@ -401,18 +496,24 @@ def main():
     map_ids = MAP_IDS if args.map_id is None else (args.map_id,)
     segments = []
     for map_id in map_ids:
-        params, trips = collect_trips(models, map_id, args.seed)
+        params, trips = collect_trips(models, map_id, seed, measure_angle=args.angle)
         if episodes is not None:
-            verify_trips(trips, map_id, args.seed, episodes)
-        segments.append(Comparison(params, trips, map_id, args.seed))
-        for name, trip in zip(POLICY_NAMES, trips, strict=True):
+            verify_trips(trips, map_id, seed, episodes, angle=args.angle)
+        segments.append(Comparison(params, trips, map_id, seed, angle=args.angle))
+        for name, trip in zip(names, trips, strict=True):
+            final = trip.frames[-1].clock
+            angles = (
+                f", mean body angle {final.mean_body_angle():.2f} deg"
+                if args.angle
+                else ""
+            )
             print(
                 f"map {map_id} {name}: {trip.outcome}, {len(trip.frames) - 1} ticks, "
-                f"{trip.frames[-1].clock.seconds()[0]:.1f} s drift",
+                f"{final.seconds()[0]:.1f} s drift{angles}",
                 flush=True,
             )
     filename = "all-maps.mp4" if len(segments) > 1 else "city-comparison.mp4"
-    output = args.output or Path("runs/sustained_drift") / filename
+    output = args.output or Path("runs", run_directory) / filename
     save_video(output, segments)
     print(output)
 

@@ -33,19 +33,30 @@ def test_no_arguments_starts_original_course_example(monkeypatch):
     assert opened == [True]
 
 
-def test_tour_advances_after_results_and_restarts_from_map_zero(monkeypatch):
+@pytest.mark.parametrize("duration_only", (False, True))
+def test_tour_advances_after_results_and_restarts_from_map_zero(
+    monkeypatch, duration_only
+):
     import pygame
     from PIL import Image
 
     import record
+    from algorithms import ppo
     from env.robotaxi import RoboTaxiEnv
+    from evaluate_drift_angle import ANGLE_CHECKPOINT
+    from evaluate_drift_duration import DURATION_CHECKPOINT
 
     monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
     monkeypatch.setattr(main, "RESULT_HOLD_SECONDS", 0.05)
     original_step = RoboTaxiEnv.step
+    original_load = ppo.load_checkpoint
     starts, terminal_frames = [], {}
     frames_polled = 0
     frame = Image.new("RGB", (32, 32))
+
+    def load_selected(path):
+        assert path == (DURATION_CHECKPOINT if duration_only else ANGLE_CHECKPOINT)
+        return original_load(DURATION_CHECKPOINT)
 
     def finish_on_first_tick(*args):
         obs, state, reward, _, info = original_step(*args)
@@ -65,6 +76,7 @@ def test_tour_advances_after_results_and_restarts_from_map_zero(monkeypatch):
         **options,
     ):
         episode = (map_id, seed)
+        assert options["show_body_angle"]
         if not starts or starts[-1] != episode:
             assert int(state.time) == 0 and drift_times == (0.0, 0.0)
             starts.append(episode)
@@ -84,9 +96,22 @@ def test_tour_advances_after_results_and_restarts_from_map_zero(monkeypatch):
         return []
 
     monkeypatch.setattr(RoboTaxiEnv, "step", staticmethod(finish_on_first_tick))
+    monkeypatch.setattr(ppo, "load_checkpoint", load_selected)
     monkeypatch.setattr(record, "render_frame", draw)
     monkeypatch.setattr(pygame.event, "get", events)
-    main.main(["--ppo-drift-time", "--seed", "42"])
+    main.main(
+        [
+            "--ppo-drift-time",
+            "--seed",
+            "42",
+            *(["--duration-only"] if duration_only else []),
+        ]
+    )
     assert starts == [(0, 42), (1, 42), (2, 42), (0, 43)]
     assert terminal_frames == {(0, 42): 2, (1, 42): 2, (2, 42): 4}
     assert not pygame.display.get_init()
+
+
+def test_duration_only_requires_the_duration_driver():
+    with pytest.raises(SystemExit):
+        main.main(["--duration-only"])

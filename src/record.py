@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from env.robotaxi import RoboTaxiEnv, TireTaxiState, ray_angles
-from env.tire_dynamics import rear_slip_angle
+from env.tire_dynamics import body_slip_angle, rear_slip_angle
 from evaluate import (
     CHECKPOINT,
     MAP_IDS,
@@ -87,6 +87,14 @@ def velocity_arrow(draw, start, end):
         [tuple(end), tuple(base + 0.5 * head * normal), tuple(base - 0.5 * head * normal)],
         fill=VELOCITY,
     )
+
+
+def format_body_angle(longitudinal, lateral):
+    """Signed angle from the nose to the ground velocity at the centre of mass."""
+    if math.hypot(longitudinal, lateral) < 1e-3:
+        return "—"
+    beta = math.degrees(float(body_slip_angle(longitudinal, lateral)))
+    return f"{beta:+z.1f}°"
 
 
 @lru_cache(maxsize=16)
@@ -235,6 +243,7 @@ def render_frame(
     control_hint=None,
     drift_times=None,
     state_value=None,
+    show_body_angle=False,
 ):
     """Render the physical state, controls and optional confirmed drift time in seconds."""
     image = Image.new("RGB", FRAME_SIZE, BACK)
@@ -296,8 +305,10 @@ def render_frame(
             ("Rear handbrake", f"{handbrake:.0%}"),
             ("Simulated time", f"{float(state.time) * params.step_size:.2f} s"),
         )
+        if show_body_angle:
+            rows = (("Body sideslip β", format_body_angle(speed, lateral)), *rows)
     for i, (name, value) in enumerate(rows):
-        y = 282 + i * 23
+        y = 274 + i * 20 if show_body_angle else 282 + i * 23
         draw.text((left_panel, y), name, font=font(15), fill=MUTED)
         draw.text((right_panel, y), value, font=font(16, True), fill=TEXT, anchor="ra")
     draw.line((left_panel, 377, right_panel, 377), fill=GRID)
