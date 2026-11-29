@@ -1,4 +1,4 @@
-"""Render both city PPO policies from the same reset on a shared simulation clock."""
+"""Render two city drivers from the same reset on a shared simulation clock."""
 
 import argparse
 import csv
@@ -20,7 +20,6 @@ from drift_street import (
     HORIZON,
     HZ,
     MAP_IDS,
-    actor_step,
     case_start,
     prepare_route,
     route_coordinates,
@@ -31,6 +30,7 @@ from evaluate_drift_angle import (
     FIRST_ANGLE_SEED,
     advance_angle_sum,
     angle_sample,
+    city_driver_step,
 )
 from evaluate_drift_duration import (
     DURATION_CHECKPOINT,
@@ -149,13 +149,12 @@ def collect_trips(weights_pair, map_id, seed, *, measure_angle=False):
     )
 
     def take_step(weights, state, obs, key, clock):
-        following, native, _, done, info, action, _ = actor_step(
+        following, native, done, info, action = city_driver_step(
             weights,
             state,
             route,
             params,
             jax.random.fold_in(key, state.time),
-            True,
             obs,
         )
         clock = clock.advance(
@@ -204,12 +203,22 @@ def display_seconds(value):
 
 
 class Comparison:
-    def __init__(self, params, trips, map_id, seed, *, angle=False):
+    def __init__(self, params, trips, map_id, seed, *, angle=False, compare_finish=False):
         self.params = params
         self.trips = trips
         self.intervals = [trip.drift_intervals() for trip in trips]
         self.map_id, self.seed = map_id, seed
         self.angle = angle
+        self.compare_finish = compare_finish
+        if compare_finish:
+            self.title = "Время до финиша"
+            self.driver_titles = ("Pure Pursuit", "Дрифт-PPO")
+        elif angle:
+            self.title = "Угол кузова в управляемом заносе"
+            self.driver_titles = ("PPO · длительность", "PPO · длительность и угол")
+        else:
+            self.title = "Время в управляемом заносе"
+            self.driver_titles = ("Прежняя PPO", "PPO с наградой за длительность заноса")
         self.end_tick = max(len(trip.frames) - 1 for trip in trips)
         self.frame_count = self.end_tick * (FPS // HZ) + 1 + 2 * FPS
 
@@ -236,13 +245,7 @@ class Comparison:
         image.paste(
             scene.crop(MAP_CROP).resize(MAP_SIZE, Image.Resampling.LANCZOS), (x, 142)
         )
-        titles = (
-            ("PPO · длительность", "PPO · длительность и угол")
-            if self.angle
-            else ("Прежняя PPO", "PPO с наградой за длительность заноса")
-        )
-        title = titles[index]
-        draw.text((x, 97), title, font=font(25, True), fill=TEXT)
+        draw.text((x, 97), self.driver_titles[index], font=font(25, True), fill=TEXT)
         total, current = previous.clock.seconds()
         if tick == last:
             status = OUTCOME_LABELS[trip.outcome]
@@ -256,7 +259,15 @@ class Comparison:
         speed = f"{math.hypot(taxi.speed, taxi.lateral_speed):.1f} м/с".replace(
             ".", ","
         )
-        if self.angle:
+        if self.compare_finish:
+            beta = format_body_angle(taxi.speed, taxi.lateral_speed).replace(".", ",")
+            metrics = (
+                (0, "Время поездки", display_seconds(tick / HZ), TEXT),
+                (197, "Скорость", speed, TEXT),
+                (374, "Время в заносе", display_seconds(total), VELOCITY),
+                (596, "Угол кузова β", beta, TEXT),
+            )
+        elif self.angle:
             beta = format_body_angle(taxi.speed, taxi.lateral_speed).replace(".", ",")
             mean = (
                 f"{previous.clock.mean_body_angle():.1f}°".replace(".", ",")
@@ -310,11 +321,7 @@ class Comparison:
         shared_tick = min(index * HZ / FPS, self.end_tick)
         image = Image.new("RGB", FRAME_SIZE, BACK)
         draw = ImageDraw.Draw(image)
-        title = (
-            "Угол кузова в управляемом заносе"
-            if self.angle
-            else "Время в управляемом заносе"
-        )
+        title = self.title
         map_name = f"Карта {self.map_id}"
         caption = f"seed {self.seed}   ·   одинаковые начальные условия"
         if show_map_title:
@@ -389,9 +396,10 @@ def save_video(target, segments):
         pending.unlink(missing_ok=True)
 
 
-def verify_trips(trips, map_id, seed, episodes, *, angle=False):
+def verify_trips(trips, map_id, seed, episodes, *, angle=False, names=None):
     """Require the recorded terminal state, physical clock and duration to match the evaluation."""
-    names = ANGLE_POLICY_NAMES if angle else POLICY_NAMES
+    if names is None:
+        names = ANGLE_POLICY_NAMES if angle else POLICY_NAMES
     for name, trip in zip(names, trips, strict=True):
         key = (name, map_id, seed)
         if key not in episodes:
@@ -400,9 +408,9 @@ def verify_trips(trips, map_id, seed, episodes, *, angle=False):
         expected = (
             int(row["steps"]),
             int(row["drift_ticks"]),
-            row["success"] == "True",
-            row["collision"] == "True",
-            row["timeout"] == "True",
+            row["success"] in (True, "True"),
+            row["collision"] in (True, "True"),
+            row["timeout"] in (True, "True"),
         )
         final = trip.frames[-1]
         recorded = (

@@ -21,7 +21,9 @@ from drift_street import (
     route_coordinates,
     write_rows,
 )
+from env.robotaxi import RoboTaxiEnv
 from env.tire_dynamics import rear_slip_angle
+from evaluate import reference_action
 from evaluate_drift_duration import (
     BOOTSTRAP_REPEATS,
     BOOTSTRAP_SEED,
@@ -39,6 +41,19 @@ from evaluate_drift_duration import (
 FIRST_ANGLE_SEED = 88300
 SEEDS_PER_MAP = 64
 ANGLE_CHECKPOINT = PROJECT / "artifacts/drift_angle/ppo_drift.npz"
+
+
+def city_driver_step(weights, state, route, params, key, native_obs):
+    """Run one city tick with a PPO checkpoint or the built-in Pure Pursuit driver."""
+    if weights is None:
+        # The reference driver uses the pedal and steering and leaves the handbrake off.
+        action = jnp.append(reference_action(native_obs, params), jnp.float32(0.0))
+        following_obs, following, _, done, info = RoboTaxiEnv.step(key, state, action, params)
+    else:
+        following, following_obs, _, done, info, action, _ = actor_step(
+            weights, state, route, params, key, True, native_obs
+        )
+    return following, following_obs, done, info, action
 
 
 def angle_sample(after, route, params, previous_arc, collision=False):
@@ -117,13 +132,12 @@ def make_episode(params):
 
         def tick(carry):
             state, native_obs, arc, length, pending, stats = carry
-            after, native_obs, _, _, info, action, _ = actor_step(
+            after, native_obs, _, info, action = city_driver_step(
                 weights,
                 state,
                 route,
                 params,
                 jax.random.fold_in(key, state.time),
-                True,
                 native_obs,
             )
             next_arc, qualifies, body, rear = angle_sample(

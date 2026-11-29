@@ -2,38 +2,43 @@
 
 **Ivan Lokhmotov · AAI-03 · i.lokhmotov@innopolis.university**
 
-Сначала я научил такси доезжать до цели, а потом для интереса сделал машинку побольше и добавил награду за то, сколько времени и под каким углом она едет в заносе.
+Сначала я обучил обычную PPO доезжать до цели. Для увеличенной машины я обучил отдельную PPO с нуля проходить повороты в заносе на полигоне. Её веса я перенёс в город, где машина училась доезжать до цели в трафике. При дальнейшем обучении я добавил награду сначала за длительность заноса, а затем и за его угол.
 
-| Отчёт | Запись поездок | Реализация и веса |
-|---|---|---|
-| [1. Колёсная база и управление](reports/environment.md) | [Программный контроллер на трёх учебных картах](course/artifacts/videos/environment.mp4) | [Среда на JAX](course/src/env/robotaxi.py) |
-| [2. Как научить PPO доезжать в заносе](reports/learning.md) | [Обычная PPO](course/artifacts/videos/ppo.mp4) · [Сравнение дрифт-моделей на трёх картах](artifacts/drift_angle/videos/all-maps.mp4) | [Учебные веса](course/artifacts/ppo_checkpoint.npz) · [Финальные дрифт-веса](artifacts/drift_angle/ppo_drift.npz) |
+| Отчёт | Реализация и веса |
+|---|---|
+| [1. Колёсная база и управление](reports/environment.md) | [Среда на JAX](course/src/env/robotaxi.py) |
+| [2. Как научить PPO доезжать в заносе](reports/learning.md) | [Учебные веса](course/artifacts/ppo_checkpoint.npz) · [Финальные дрифт-веса](artifacts/drift_angle/ppo_drift.npz) |
 
-В учебной среде программный контроллер и PPO прошли по 96 из 96 поездок. В дрифт-эксперименте обе политики дошли до цели на 192 из 192 одинаковых стартов. После добавления награды за угол средний угол кузова в заносе вырос с 23,37° до 34,17°, а среднее время до финиша — с 10,81 до 12,07 с. [Учебные результаты](course/artifacts/evaluation/summary.csv) · [Дрифт по каждой карте](artifacts/drift_angle/evaluation/summary.csv)
+На видео слева едет Pure Pursuit, справа — финальная дрифт-PPO. У них одна и та же машина с боковым скольжением шин, одинаковые старты и трафик. На трёх картах PPO доехала 192 раза из 192, Pure Pursuit — 190. На 190 общих финишах поездка заняла в среднем **12,05 с у PPO и 17,98 с у Pure Pursuit**. PPO потребовалось на 5,93 с (33%) меньше времени. У этого Pure Pursuit целевая скорость на прямой ограничена 4 м/с. [Синхронное видео на трёх картах](artifacts/drift_angle/pure_pursuit/all-maps.mp4) · [Время и скорость по картам](artifacts/drift_angle/pure_pursuit/paired.csv)
+
+В учебных записях обычная PPO и программный контроллер ездят на одной кинематической модели без бокового скольжения. Оба доехали 96 раз из 96. В отдельном дрифт-эксперименте после добавления награды за угол средний угол кузова в заносе вырос с 23,37° до 34,17°, а среднее время до финиша — с 10,81 до 12,07 с. [Учебные результаты](course/artifacts/evaluation/summary.csv) · [Дрифт по каждой карте](artifacts/drift_angle/evaluation/summary.csv)
 
 ## Запуск
 
-Проверено на Python 3.11 и JAX на CPU. Из корня свежего клона в PowerShell выполните
+**Посмотреть готовую дрифт-PPO на трёх картах**
 
 ~~~powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe src\main.py --ppo-drift-time --all-maps --seed 88300
 ~~~
 
-Последняя команда открывает финальную дрифт-модель и по очереди показывает карты 0, 1 и 2. Для ручного вождения выполните `python src/main.py --drift --map 0 --seed 88300`. W/S управляют педалью, A/D — рулём, пробел включает рабочий тормоз, Shift — задний ручник.
+**Управлять машиной с клавиатуры** (W/S — педаль, A/D — руль, пробел — тормоз, Shift — ручник)
 
-На Linux и macOS окружение создаётся командой `python3.11 -m venv .venv`. Интерпретатор находится в `.venv/bin/python`. В примерах ниже и в отчётах `python` означает интерпретатор созданного окружения.
+~~~powershell
+.\.venv\Scripts\python.exe src\main.py --drift --map 0 --seed 88300
+~~~
 
 ## Повтор результатов
 
+Для нового клона в PowerShell создайте окружение командой `py -3.11 -m venv .venv` и установите зависимости командой `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`. Команды ниже выполняются в этом окружении.
+
 ~~~sh
+python src/compare_city_drivers.py --output-dir runs/compare-drivers
 python src/evaluate_drift_angle.py --output-dir runs/check-drift/evaluation
 python -m pytest -q
 cd course
 python src/evaluate.py --out-dir ../runs/check-course/evaluation
 ~~~
 
-Первая команда сравнивает приложенные дрифт-веса и предыдущую модель на 64 стартах каждой карты. Последняя проверяет обычную PPO, программный контроллер и случайное управление. Для записи видео и повторного обучения приведены отдельные команды. [Учебная среда](course/README.md) · [Обучение дрифт-модели](artifacts/drift_angle/TRAINING.md) · [Измерение угла и запись сравнения](reports/drift-angle.md)
+Первая команда записывает синхронное видео и сохраняет результаты 192 парных заездов. Вторая сравнивает финальную дрифт-PPO с предыдущей моделью. Последняя проверяет обычную PPO, программный контроллер и случайное управление. [Учебная среда](course/README.md) · [Обучение дрифт-модели](artifacts/drift_angle/TRAINING.md) · [Измерение угла и запись сравнения](reports/drift-angle.md)
 
 В основу среды легли планировки, интерфейс `BaseEnv` и навигатор учебного репозитория InnoRL. Опыты с увеличенной колёсной базой, предшествовавшие дрифту, собраны в технических заметках. [Исходный проект InnoRL](https://github.com/InnoRL/IAEML-assignment/tree/1056d711e166747cc485725e31f2535967b030dd) · [Геометрия увеличенного такси](reports/kinematics-notes.md) · [PPO на увеличенном такси без бокового скольжения](reports/kinematic-ppo-notes.md)
