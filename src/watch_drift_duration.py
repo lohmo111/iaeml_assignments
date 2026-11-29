@@ -214,7 +214,7 @@ class Comparison:
             self.title = "Время до финиша"
             self.driver_titles = ("Pure Pursuit", "Дрифт-PPO")
         elif angle:
-            self.title = "Угол кузова в управляемом заносе"
+            self.title = "Длительность заноса и угол кузова"
             self.driver_titles = ("PPO · длительность", "PPO · длительность и угол")
         else:
             self.title = "Время в управляемом заносе"
@@ -254,6 +254,8 @@ class Comparison:
             status, colour = "В заносе", VELOCITY
         else:
             status, colour = "В движении", MUTED
+        if self.angle and not self.compare_finish:
+            status = f"{status} · {display_seconds(tick / HZ)} от старта"
         draw.text((right, 105), status, font=font(17, True), fill=colour, anchor="ra")
         time_metric = (0, "Время в заносе", display_seconds(total), VELOCITY)
         speed = f"{math.hypot(taxi.speed, taxi.lateral_speed):.1f} м/с".replace(

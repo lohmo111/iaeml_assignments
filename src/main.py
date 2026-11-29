@@ -249,33 +249,39 @@ def main(argv=None):
     parser.add_argument("--robotaxi", action="store_true", help="Drive the assignment vehicle")
     parser.add_argument("--drift", action="store_true", help="Drive with tire slip and rear handbrake")
     parser.add_argument("--ppo-drift", action="store_true", help="Watch the trained PPO drive the powered taxi")
-    parser.add_argument(
+    city_models = parser.add_mutually_exclusive_group()
+    city_models.add_argument(
+        "--ppo-model", choices=("duration", "duration-angle"),
+        help="Watch the city PPO trained for drift duration or for duration and body angle",
+    )
+    city_models.add_argument(
         "--ppo-drift-time", action="store_true", help="Watch the PPO trained for drift duration, body angle and arrival"
     )
     parser.add_argument(
-        "--duration-only", action="store_true", help="Use the previous duration-reward PPO with --ppo-drift-time"
+        "--duration-only", action="store_true", help="Use the duration-reward PPO with --ppo-drift-time"
     )
     maps = parser.add_mutually_exclusive_group()
     maps.add_argument("--map", type=int, choices=CITY_MAPS, dest="map_id", help="Stay on one city map")
     maps.add_argument(
         "--all-maps", action="store_true",
-        help="Watch PPO drive maps 0, 1 and 2 with the same seed (default for --ppo-drift-time)",
+        help="Watch PPO drive maps 0, 1 and 2 with the same seed (default for the drift-duration models)",
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
+    duration = args.ppo_drift_time or args.ppo_model is not None
     if args.duration_only and not args.ppo_drift_time:
         parser.error("--duration-only requires --ppo-drift-time")
-    if args.all_maps and not (args.ppo_drift or args.ppo_drift_time):
-        parser.error("--all-maps requires --ppo-drift-time or --ppo-drift")
-    if args.robotaxi or args.drift or args.ppo_drift or args.ppo_drift_time:
+    if args.all_maps and not (args.ppo_drift or duration):
+        parser.error("--all-maps requires --ppo-model, --ppo-drift-time or --ppo-drift")
+    if args.robotaxi or args.drift or args.ppo_drift or duration:
         drive_robotaxi(
             0 if args.map_id is None else args.map_id,
             args.seed,
             drift=args.drift,
             autonomous=args.ppo_drift,
-            duration=args.ppo_drift_time,
-            duration_only=args.duration_only,
-            all_maps=args.all_maps or (args.ppo_drift_time and args.map_id is None),
+            duration=duration,
+            duration_only=args.duration_only or args.ppo_model == "duration",
+            all_maps=args.all_maps or (duration and args.map_id is None),
         )
     else:
         run_course_example()

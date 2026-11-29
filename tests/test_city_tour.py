@@ -33,9 +33,17 @@ def test_no_arguments_starts_original_course_example(monkeypatch):
     assert opened == [True]
 
 
-@pytest.mark.parametrize("duration_only", (False, True))
+@pytest.mark.parametrize(
+    ("arguments", "duration_only"),
+    [
+        (["--ppo-model", "duration"], True),
+        (["--ppo-model", "duration-angle"], False),
+        (["--ppo-drift-time"], False),
+        (["--ppo-drift-time", "--duration-only"], True),
+    ],
+)
 def test_tour_advances_after_results_and_restarts_from_map_zero(
-    monkeypatch, duration_only
+    monkeypatch, arguments, duration_only
 ):
     import pygame
     from PIL import Image
@@ -99,14 +107,7 @@ def test_tour_advances_after_results_and_restarts_from_map_zero(
     monkeypatch.setattr(ppo, "load_checkpoint", load_selected)
     monkeypatch.setattr(record, "render_frame", draw)
     monkeypatch.setattr(pygame.event, "get", events)
-    main.main(
-        [
-            "--ppo-drift-time",
-            "--seed",
-            "42",
-            *(["--duration-only"] if duration_only else []),
-        ]
-    )
+    main.main([*arguments, "--seed", "42"])
     assert starts == [(0, 42), (1, 42), (2, 42), (0, 43)]
     assert terminal_frames == {(0, 42): 2, (1, 42): 2, (2, 42): 4}
     assert not pygame.display.get_init()
